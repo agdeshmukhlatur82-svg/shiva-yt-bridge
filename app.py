@@ -67,7 +67,8 @@ def yt_stream():
     yt_cmd = [
         "yt-dlp",
         "--force-ipv4",
-        "-f", "bestaudio/best",
+        "--extractor-args", "youtube:player_client=android_vr,tv,web_safari",
+        "-f", "ba/b",
         "--no-playlist",
         "--no-warnings",
         "-o", "-",
@@ -90,7 +91,6 @@ def yt_stream():
     ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     yt_proc.stdout.close()
 
-    # पहिला 4KB MP3 डेटा तयार होईपर्यंत थांबा जेणेकरून ESP32 ला लगेच ऑडिओ मिळेल
     first_chunk = ff_proc.stdout.read(4096)
     if not first_chunk:
         yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore")
@@ -123,6 +123,4 @@ def yt_stream():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port)port=port)
