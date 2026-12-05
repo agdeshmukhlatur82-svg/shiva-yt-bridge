@@ -8,13 +8,22 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
+LAST_LOG = {
+    "vid": "",
+    "status": "idle",
+    "real_audio_started": False,
+    "real_bytes_sent": 0,
+    "wait_seconds": 0.0,
+    "error": ""
+}
+
 def build_valid_silent_mp3():
     try:
         cmd = [
             "ffmpeg", "-loglevel", "error",
             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
             "-t", "0.5",
-            "-ar", "44100", "-ac", "2", "-b:a", "96k",
+            "-ar", "44100", "-ac", "2", "-b:a", "64k",
             "-write_xing", "0", "-id3v2_version", "0",
             "-f", "mp3", "pipe:1"
         ]
@@ -25,7 +34,7 @@ def build_valid_silent_mp3():
         print("Silent MP3 gen warning:", e)
     return b""
 
-# सर्व्हर सुरू होतानाच ०.५ सेकंदाचा अस्सल शांत MP3 तुकडा तयार ठेवा
+# 44100 Hz, Stereo, 64 kbps चा ०.५ सेकंदाचा अस्सल शांत MP3 तुकडा
 VALID_SILENT_MP3 = build_valid_silent_mp3()
 
 def get_proxy_args():
@@ -41,6 +50,10 @@ def home():
         "proxy_configured": has_proxy,
         "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
+
+@app.route("/yt_last_log")
+def yt_last_log():
+    return jsonify(LAST_LOG)
 
 @app.route("/yt_search")
 def yt_search():
@@ -95,7 +108,14 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting valid MP3 stream for: {video_url}")
+    LAST_LOG.update({
+        "vid": vid,
+        "status": "connecting",
+        "real_audio_started": False,
+        "real_bytes_sent": 0,
+        "wait_seconds": 0.0,
+        "error": ""
+    })
 
     def generate():
         yt_cmd = [
@@ -103,8 +123,10 @@ def yt_stream():
             "--force-ipv4",
             "--no-progress",
             "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout", "15",
             *get_proxy_args(),
-            "-f", "ba[ext=m4a]/ba/b",
+            "-f", "wa/ba/b",
             "-o", "-",
             video_url
         ]
@@ -112,14 +134,14 @@ def yt_stream():
         ffmpeg_cmd = [
             "ffmpeg",
             "-loglevel", "error",
-            "-probesize", "65536",
-            "-analyzeduration", "1000000",
+            "-probesize", "32768",
+            "-analyzeduration", "500000",
             "-fflags", "+nobuffer",
             "-i", "pipe:0",
             "-vn",
             "-ar", "44100",
             "-ac", "2",
-            "-b:a", "96k",
+            "-b:a", "64k",
             "-write_xing", "0",
             "-id3v2_version", "0",
             "-f", "mp3",
@@ -142,7 +164,7 @@ def yt_stream():
                     txt = line.decode("utf-8", errors="ignore").strip()
                     if txt:
                         err_lines.append(txt)
-                        if len(err_lines) > 10:
+                        if len(err_lines) > 8:
                             err_lines.pop(0)
             except Exception:
                 pass
@@ -171,28 +193,44 @@ def yt_stream():
         threading.Thread(target=reader_worker, daemon=True).start()
 
         try:
+            # ESP32 चा AudioBuffer सुरुवातीला रिकामा (readSpace: 0) राहू नये म्हणून २ सेकंदांचा बफर भरा
+            if VALID_SILENT_MP3:
+                yield VALID_SILENT_MP3 * 4
+
             started_real_audio = False
             start_wait = time.time()
             while not started_real_audio:
-                if time.time() - start_wait > 35:
-                    print("Timeout waiting for real audio")
+                elapsed = round(time.time() - start_wait, 1)
+                LAST_LOG["wait_seconds"] = elapsed
+                if elapsed > 35:
+                    LAST_LOG["status"] = "timeout_waiting_ytdlp"
+                    LAST_LOG["error"] = " | ".join(err_lines)
                     return
                 try:
-                    item = audio_queue.get(timeout=0.5)
+                    item = audio_queue.get(timeout=0.45)
                     if item is None:
-                        if err_lines:
-                            print("YT-DLP Error:", " | ".join(err_lines))
+                        LAST_LOG["status"] = "ytdlp_failed"
+                        LAST_LOG["error"] = " | ".join(err_lines)
                         return
-                    yield item
                     started_real_audio = True
+                    LAST_LOG["real_audio_started"] = True
+                    LAST_LOG["status"] = "streaming_audio"
+                    LAST_LOG["real_bytes_sent"] += len(item)
+                    yield item
                 except queue.Empty:
                     if VALID_SILENT_MP3:
                         yield VALID_SILENT_MP3
 
             while True:
-                item = audio_queue.get()
-                if item is None:
+                try:
+                    item = audio_queue.get(timeout=20)
+                except queue.Empty:
+                    LAST_LOG["status"] = "midstream_stall"
                     break
+                if item is None:
+                    LAST_LOG["status"] = "finished"
+                    break
+                LAST_LOG["real_bytes_sent"] += len(item)
                 yield item
         finally:
             stop_event.set()
