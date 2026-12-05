@@ -3,11 +3,12 @@ import subprocess
 import json
 import threading
 import queue
+import time
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-# 44100 Hz, Stereo, 96 kbps चा अचूक 313-byte शांत MP3 फ्रेम (ESP32 टाइमआउट टाळण्यासाठी)
+# 44100 Hz, Stereo, 96 kbps चा अचूक 313-byte शांत MP3 फ्रेम
 SILENT_MP3_FRAME = b"\xff\xfb\x70\x00" + (b"\x00" * 309)
 
 def get_proxy_args():
@@ -22,6 +23,29 @@ def home():
         "service": "Shiva YouTube Audio Bridge",
         "proxy_configured": has_proxy
     })
+
+@app.route("/yt_debug")
+def yt_debug():
+    vid = request.args.get("id", "dQw4w9WgXcQ").strip()
+    video_url = f"https://www.youtube.com/watch?v={vid}"
+    cmd = [
+        "yt-dlp",
+        "--force-ipv4",
+        "--no-playlist",
+        "--simulate",
+        "--print", "%(title)s | %(duration)s sec",
+        *get_proxy_args(),
+        video_url
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        return jsonify({
+            "returncode": res.returncode,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip()[-400:]
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/yt_search")
 def yt_search():
@@ -76,7 +100,7 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting keep-alive MP3 stream for: {video_url}")
+    print(f"Starting fast MP3 stream for: {video_url}")
 
     def generate():
         yt_cmd = [
@@ -84,9 +108,8 @@ def yt_stream():
             "--force-ipv4",
             "--no-progress",
             "--no-playlist",
-            "--extractor-args", "youtube:player_client=android_vr,ios,web",
             *get_proxy_args(),
-            "-f", "ba/b",
+            "-f", "ba[ext=m4a]/ba/b",
             "-o", "-",
             video_url
         ]
@@ -94,6 +117,8 @@ def yt_stream():
         ffmpeg_cmd = [
             "ffmpeg",
             "-loglevel", "error",
+            "-probesize", "65536",
+            "-analyzeduration", "1000000",
             "-fflags", "+nobuffer",
             "-i", "pipe:0",
             "-vn",
@@ -107,11 +132,25 @@ def yt_stream():
         ]
 
         yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         yt_proc.stdout.close()
 
         audio_queue = queue.Queue(maxsize=64)
         stop_event = threading.Event()
+        err_lines = []
+
+        def stderr_drain():
+            try:
+                for line in iter(yt_proc.stderr.readline, b""):
+                    if stop_event.is_set():
+                        break
+                    txt = line.decode("utf-8", errors="ignore").strip()
+                    if txt:
+                        err_lines.append(txt)
+                        if len(err_lines) > 10:
+                            err_lines.pop(0)
+            except Exception:
+                pass
 
         def reader_worker():
             try:
@@ -121,38 +160,39 @@ def yt_stream():
                         break
                     while not stop_event.is_set():
                         try:
-                            audio_queue.put(chunk, timeout=0.5)
+                            audio_queue.put(chunk, timeout=0.4)
                             break
                         except queue.Full:
                             continue
             finally:
                 while not stop_event.is_set():
                     try:
-                        audio_queue.put(None, timeout=0.5)
+                        audio_queue.put(None, timeout=0.4)
                         break
                     except queue.Full:
                         continue
 
-        t = threading.Thread(target=reader_worker, daemon=True)
-        t.start()
+        threading.Thread(target=stderr_drain, daemon=True).start()
+        threading.Thread(target=reader_worker, daemon=True).start()
 
         try:
             started_real_audio = False
-            # पहिला खरा ऑडिओ येईपर्यंत दर 0.5 सेकंदाला शांत MP3 फ्रेम्स पाठवून ESP32 कनेक्शन जिवंत ठेवा
+            start_wait = time.time()
             while not started_real_audio:
+                if time.time() - start_wait > 35:
+                    print("Timeout waiting for real audio")
+                    return
                 try:
-                    item = audio_queue.get(timeout=0.5)
+                    item = audio_queue.get(timeout=0.4)
                     if item is None:
-                        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                        if yt_err:
-                            print("YT-DLP stderr:", yt_err[-300:])
+                        if err_lines:
+                            print("YT-DLP Error:", " | ".join(err_lines))
                         return
                     yield item
                     started_real_audio = True
                 except queue.Empty:
-                    yield SILENT_MP3_FRAME * 8
+                    yield SILENT_MP3_FRAME * 10
 
-            # खरा ऑडिओ सुरू झाल्यावर अखंडपणे स्ट्रीम करा
             while True:
                 item = audio_queue.get()
                 if item is None:
