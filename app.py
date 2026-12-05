@@ -100,7 +100,7 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting fast MP3 stream for: {video_url}")
+    print(f"Starting raw radio-style MP3 stream for: {video_url}")
 
     def generate():
         yt_cmd = [
@@ -191,7 +191,7 @@ def yt_stream():
                     yield item
                     started_real_audio = True
                 except queue.Empty:
-                    yield SILENT_MP3_FRAME * 10
+                    yield SILENT_MP3_FRAME * 12
 
             while True:
                 item = audio_queue.get()
@@ -206,6 +206,8 @@ def yt_stream():
             yt_proc.wait()
 
     headers = {
+        "Content-Length": "104857600",
+        "Accept-Ranges": "none",
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
         "icy-name": "Shiva YouTube Audio"
