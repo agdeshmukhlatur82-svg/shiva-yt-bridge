@@ -1,9 +1,14 @@
 import os
 import subprocess
 import json
+import threading
+import queue
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
+
+# 44100 Hz, Stereo, 96 kbps चा अचूक 313-byte शांत MP3 फ्रेम (ESP32 टाइमआउट टाळण्यासाठी)
+SILENT_MP3_FRAME = b"\xff\xfb\x70\x00" + (b"\x00" * 309)
 
 def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
@@ -71,7 +76,7 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Streaming immediate response for: {video_url}")
+    print(f"Starting keep-alive MP3 stream for: {video_url}")
 
     def generate():
         yt_cmd = [
@@ -79,6 +84,7 @@ def yt_stream():
             "--force-ipv4",
             "--no-progress",
             "--no-playlist",
+            "--extractor-args", "youtube:player_client=android_vr,ios,web",
             *get_proxy_args(),
             "-f", "ba/b",
             "-o", "-",
@@ -94,6 +100,8 @@ def yt_stream():
             "-ar", "44100",
             "-ac", "2",
             "-b:a", "96k",
+            "-write_xing", "0",
+            "-id3v2_version", "0",
             "-f", "mp3",
             "pipe:1"
         ]
@@ -102,16 +110,56 @@ def yt_stream():
         ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         yt_proc.stdout.close()
 
+        audio_queue = queue.Queue(maxsize=64)
+        stop_event = threading.Event()
+
+        def reader_worker():
+            try:
+                while not stop_event.is_set():
+                    chunk = ff_proc.stdout.read(2048)
+                    if not chunk:
+                        break
+                    while not stop_event.is_set():
+                        try:
+                            audio_queue.put(chunk, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            finally:
+                while not stop_event.is_set():
+                    try:
+                        audio_queue.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+
+        t = threading.Thread(target=reader_worker, daemon=True)
+        t.start()
+
         try:
+            started_real_audio = False
+            # पहिला खरा ऑडिओ येईपर्यंत दर 0.5 सेकंदाला शांत MP3 फ्रेम्स पाठवून ESP32 कनेक्शन जिवंत ठेवा
+            while not started_real_audio:
+                try:
+                    item = audio_queue.get(timeout=0.5)
+                    if item is None:
+                        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                        if yt_err:
+                            print("YT-DLP stderr:", yt_err[-300:])
+                        return
+                    yield item
+                    started_real_audio = True
+                except queue.Empty:
+                    yield SILENT_MP3_FRAME * 8
+
+            # खरा ऑडिओ सुरू झाल्यावर अखंडपणे स्ट्रीम करा
             while True:
-                chunk = ff_proc.stdout.read(2048)
-                if not chunk:
-                    yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                    if yt_err:
-                        print("YT-DLP stderr:", yt_err[-300:])
+                item = audio_queue.get()
+                if item is None:
                     break
-                yield chunk
+                yield item
         finally:
+            stop_event.set()
             ff_proc.kill()
             yt_proc.kill()
             ff_proc.wait()
