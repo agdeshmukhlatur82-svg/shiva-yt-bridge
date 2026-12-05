@@ -4,9 +4,28 @@ import json
 import threading
 import queue
 import time
+import base64
+import shutil
+import uuid
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
+
+MASTER_COOKIE_FILE = "/tmp/yt_cookies_master.txt"
+
+def init_cookies():
+    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+    if b64:
+        try:
+            raw = base64.b64decode(b64)
+            with open(MASTER_COOKIE_FILE, "wb") as f:
+                f.write(raw)
+            return True
+        except Exception as e:
+            print("Cookie decode error:", e)
+    return False
+
+COOKIES_READY = init_cookies()
 
 LAST_LOG = {
     "vid": "",
@@ -34,12 +53,18 @@ def build_valid_silent_mp3():
         print("Silent MP3 gen warning:", e)
     return b""
 
-# 44100 Hz, Stereo, 64 kbps चा ०.५ सेकंदाचा अस्सल शांत MP3 तुकडा
 VALID_SILENT_MP3 = build_valid_silent_mp3()
 
 def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
     return ["--proxy", proxy] if proxy else []
+
+def make_temp_cookie_args():
+    if COOKIES_READY and os.path.exists(MASTER_COOKIE_FILE):
+        tmp_path = f"/tmp/cookies_{uuid.uuid4().hex}.txt"
+        shutil.copyfile(MASTER_COOKIE_FILE, tmp_path)
+        return ["--cookies", tmp_path], tmp_path
+    return [], None
 
 @app.route("/")
 def home():
@@ -48,6 +73,7 @@ def home():
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
         "proxy_configured": has_proxy,
+        "cookies_configured": COOKIES_READY,
         "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
 
@@ -62,6 +88,7 @@ def yt_search():
         return jsonify([])
 
     target = q if (q.startswith("http://") or q.startswith("https://")) else f"ytsearch10:{q}"
+    cookie_args, tmp_cookie = make_temp_cookie_args()
 
     cmd = [
         "yt-dlp",
@@ -70,6 +97,7 @@ def yt_search():
         "--dump-single-json",
         "--no-warnings",
         *get_proxy_args(),
+        *cookie_args,
         "--playlist-end", "10",
         target
     ]
@@ -100,6 +128,9 @@ def yt_search():
     except Exception as e:
         print("Search Exception:", e)
         return jsonify([])
+    finally:
+        if tmp_cookie and os.path.exists(tmp_cookie):
+            os.remove(tmp_cookie)
 
 @app.route("/yt_stream")
 def yt_stream():
@@ -118,6 +149,7 @@ def yt_stream():
     })
 
     def generate():
+        cookie_args, tmp_cookie = make_temp_cookie_args()
         yt_cmd = [
             "yt-dlp",
             "--force-ipv4",
@@ -126,6 +158,7 @@ def yt_stream():
             "--no-warnings",
             "--socket-timeout", "15",
             *get_proxy_args(),
+            *cookie_args,
             "-f", "wa/ba/b",
             "-o", "-",
             video_url
@@ -193,7 +226,6 @@ def yt_stream():
         threading.Thread(target=reader_worker, daemon=True).start()
 
         try:
-            # ESP32 चा AudioBuffer सुरुवातीला रिकामा (readSpace: 0) राहू नये म्हणून २ सेकंदांचा बफर भरा
             if VALID_SILENT_MP3:
                 yield VALID_SILENT_MP3 * 4
 
@@ -238,6 +270,8 @@ def yt_stream():
             yt_proc.kill()
             ff_proc.wait()
             yt_proc.wait()
+            if tmp_cookie and os.path.exists(tmp_cookie):
+                os.remove(tmp_cookie)
 
     headers = {
         "Cache-Control": "no-cache",
