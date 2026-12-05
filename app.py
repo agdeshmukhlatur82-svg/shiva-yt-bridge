@@ -19,6 +19,7 @@ def yt_search():
 
     cmd = [
         "yt-dlp",
+        "--force-ipv4",
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
@@ -27,8 +28,9 @@ def yt_search():
     ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if res.returncode != 0 or not res.stdout.strip():
+            print("Search stderr:", res.stderr)
             return jsonify([])
 
         data = json.loads(res.stdout)
@@ -50,7 +52,7 @@ def yt_search():
 
         return jsonify(items[:10])
     except Exception as e:
-        print("Search Error:", e)
+        print("Search Exception:", e)
         return jsonify([])
 
 @app.route("/yt_stream")
@@ -60,31 +62,22 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
+    print(f"Starting piped stream for: {video_url}")
 
     yt_cmd = [
         "yt-dlp",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        "--extractor-args", "youtube:player_client=ios,android,web",
-        "-g",
+        "--force-ipv4",
+        "-f", "bestaudio/best",
+        "--no-playlist",
         "--no-warnings",
+        "-o", "-",
         video_url
     ]
-
-    try:
-        res = subprocess.run(yt_cmd, capture_output=True, text=True, timeout=15)
-        audio_url = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
-        if not audio_url:
-            return "Could not extract audio stream", 500
-    except Exception as e:
-        return f"Extraction error: {e}", 500
 
     ffmpeg_cmd = [
         "ffmpeg",
         "-loglevel", "error",
-        "-reconnect", "1",
-        "-reconnect_streamed", "1",
-        "-reconnect_delay_max", "5",
-        "-i", audio_url,
+        "-i", "pipe:0",
         "-vn",
         "-ar", "44100",
         "-ac", "2",
@@ -93,20 +86,43 @@ def yt_stream():
         "pipe:1"
     ]
 
+    yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    yt_proc.stdout.close()
+
+    # पहिला 4KB MP3 डेटा तयार होईपर्यंत थांबा जेणेकरून ESP32 ला लगेच ऑडिओ मिळेल
+    first_chunk = ff_proc.stdout.read(4096)
+    if not first_chunk:
+        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore")
+        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore")
+        yt_proc.kill()
+        ff_proc.kill()
+        print("YT-DLP Error:", yt_err)
+        print("FFMPEG Error:", ff_err)
+        return f"Stream failed: {yt_err[:350]}", 500
+
     def generate():
-        proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
+            yield first_chunk
             while True:
-                chunk = proc.stdout.read(4096)
+                chunk = ff_proc.stdout.read(4096)
                 if not chunk:
                     break
                 yield chunk
         finally:
-            proc.kill()
-            proc.wait()
+            ff_proc.kill()
+            yt_proc.kill()
+            ff_proc.wait()
+            yt_proc.wait()
 
-    return Response(stream_with_context(generate()), mimetype="audio/mpeg")
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no"
+    }
+    return Response(stream_with_context(generate()), mimetype="audio/mpeg", headers=headers)
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
