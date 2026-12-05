@@ -5,7 +5,6 @@ import urllib.request
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
-COOKIES_PATH = "/tmp/cookies.txt"
 
 def check_pot_server():
     try:
@@ -13,14 +12,6 @@ def check_pot_server():
             return r.status == 200
     except Exception:
         return False
-
-def get_cookie_args():
-    cookies_data = os.environ.get("YT_COOKIES", "").strip()
-    if cookies_data:
-        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-            f.write(cookies_data + "\n")
-        return ["--cookies", COOKIES_PATH]
-    return []
 
 @app.route("/")
 def home():
@@ -76,18 +67,13 @@ def yt_search():
         print("Search Exception:", e)
         return jsonify([])
 
-def start_audio_pipeline(video_url, use_cookies=False):
-    if use_cookies:
-        extra_args = [*get_cookie_args(), "--extractor-args", "youtube:player_client=web_safari"]
-    else:
-        extra_args = ["--extractor-args", "youtube:player_client=mweb,tv,android_vr"]
-
+def try_ytdlp_pipeline(video_url):
     yt_cmd = [
         "yt-dlp",
         "--force-ipv4",
         "--no-progress",
         "--no-playlist",
-        *extra_args,
+        "--extractor-args", "youtube:player_client=mweb,web",
         "-f", "ba/b",
         "-o", "-",
         video_url
@@ -119,8 +105,67 @@ def start_audio_pipeline(video_url, use_cookies=False):
     ff_proc.kill()
     yt_proc.wait()
     ff_proc.wait()
-    err_msg = yt_err[-500:] if yt_err else ff_err[-500:]
+    err_msg = yt_err[-400:] if yt_err else ff_err[-400:]
     return None, None, None, err_msg
+
+def try_piped_pipeline(vid):
+    piped_hosts = [
+        "https://pipedapi.kavin.rocks",
+        "https://api.piped.private.coffee",
+        "https://pipedapi.tokhmi.xyz",
+        "https://pipedapi.adminforge.de"
+    ]
+    last_err = "No Piped host responded"
+
+    for host in piped_hosts:
+        try:
+            req = urllib.request.Request(
+                f"{host}/streams/{vid}",
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8"))
+                streams = data.get("audioStreams", [])
+                if not streams:
+                    continue
+
+                # सर्वोत्तम ऑडिओ स्ट्रीम निवडा
+                streams.sort(key=lambda s: s.get("bitrate", 0), reverse=True)
+                audio_url = streams[0].get("url", "")
+                if not audio_url:
+                    continue
+
+                ffmpeg_cmd = [
+                    "ffmpeg",
+                    "-loglevel", "error",
+                    "-reconnect", "1",
+                    "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "5",
+                    "-i", audio_url,
+                    "-vn",
+                    "-ar", "44100",
+                    "-ac", "2",
+                    "-b:a", "128k",
+                    "-f", "mp3",
+                    "pipe:1"
+                ]
+                ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                first_chunk = ff_proc.stdout.read(4096)
+                if first_chunk:
+                    print(f"Streaming via Piped fallback: {host}")
+                    return None, ff_proc, first_chunk, ""
+
+                ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                ff_proc.kill()
+                ff_proc.wait()
+                last_err = f"{host}: {ff_err[-200:]}"
+        except Exception as e:
+            last_err = f"{host}: {e}"
+            continue
+
+    return None, None, None, last_err
 
 @app.route("/yt_stream")
 def yt_stream():
@@ -129,19 +174,21 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting piped stream for: {video_url}")
+    print(f"Starting stream for: {video_url}")
 
-    # टप्पा १: PO Token सह कुकीजशिवाय प्रयत्न करा (403 टाळण्यासाठी)
-    yt_proc, ff_proc, first_chunk, err_msg = start_audio_pipeline(video_url, use_cookies=False)
+    # टप्पा १: PO Token सह mweb/web क्लायंटद्वारे थेट प्रयत्न
+    yt_proc, ff_proc, first_chunk, err1 = try_ytdlp_pipeline(video_url)
 
-    # टप्पा २: गरज पडल्यास कुकीजसह बॅकअप प्रयत्न
-    if not first_chunk and os.environ.get("YT_COOKIES", "").strip():
-        print("Retrying with cookies fallback...")
-        yt_proc, ff_proc, first_chunk, err_msg = start_audio_pipeline(video_url, use_cookies=True)
+    # टप्पा २: Render च्या IP ला YouTube ने रोखल्यास Clean-IP Piped सर्व्हरचा वापर
+    err2 = ""
+    if not first_chunk:
+        print("Primary yt-dlp failed, trying Piped fallback...")
+        yt_proc, ff_proc, first_chunk, err2 = try_piped_pipeline(vid)
 
     if not first_chunk:
-        print("Stream failed:", err_msg)
-        return f"Stream failed: {err_msg}", 500
+        full_err = f"[1: {err1}] | [2: {err2}]"
+        print("All stream methods failed:", full_err)
+        return f"Stream failed: {full_err}", 500
 
     def generate():
         try:
@@ -152,10 +199,12 @@ def yt_stream():
                     break
                 yield chunk
         finally:
-            ff_proc.kill()
-            yt_proc.kill()
-            ff_proc.wait()
-            yt_proc.wait()
+            if ff_proc:
+                ff_proc.kill()
+                ff_proc.wait()
+            if yt_proc:
+                yt_proc.kill()
+                yt_proc.wait()
 
     headers = {
         "Cache-Control": "no-cache",
