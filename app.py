@@ -206,7 +206,6 @@ def yt_stream():
             yt_proc.wait()
 
     headers = {
-        "Content-Length": "104857600",
         "Accept-Ranges": "none",
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
