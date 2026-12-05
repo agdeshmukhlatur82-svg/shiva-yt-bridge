@@ -6,19 +6,44 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-def check_pot_server():
+STATIC_INVIDIOUS_HOSTS = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yt.artemislena.eu",
+    "https://invidious.protokolla.fi",
+    "https://invidious.privacyredirect.com",
+    "https://iv.datura.network"
+]
+
+def get_invidious_hosts():
+    hosts = list(STATIC_INVIDIOUS_HOSTS)
     try:
-        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=1) as r:
-            return r.status == 200
+        req = urllib.request.Request(
+            "https://api.invidious.io/instances.json?sort_by=health",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                for item in data:
+                    if isinstance(item, list) and len(item) >= 2 and isinstance(item[1], dict):
+                        meta = item[1]
+                        if meta.get("type") == "https" and meta.get("api") is True:
+                            uri = meta.get("uri", "").rstrip("/")
+                            if uri and uri not in hosts:
+                                hosts.append(uri)
+                            if len(hosts) >= 12:
+                                break
     except Exception:
-        return False
+        pass
+    return hosts
 
 @app.route("/")
 def home():
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
-        "pot_server_active": check_pot_server()
+        "mode": "yt-dlp + invidious-proxy"
     })
 
 @app.route("/yt_search")
@@ -73,7 +98,7 @@ def try_ytdlp_pipeline(video_url):
         "--force-ipv4",
         "--no-progress",
         "--no-playlist",
-        "--extractor-args", "youtube:player_client=mweb,web",
+        "--extractor-args", "youtube:player_client=ios,mediaconnect",
         "-f", "ba/b",
         "-o", "-",
         video_url
@@ -105,45 +130,45 @@ def try_ytdlp_pipeline(video_url):
     ff_proc.kill()
     yt_proc.wait()
     ff_proc.wait()
-    err_msg = yt_err[-400:] if yt_err else ff_err[-400:]
+    err_msg = yt_err[-300:] if yt_err else ff_err[-300:]
     return None, None, None, err_msg
 
-def try_piped_pipeline(vid):
-    piped_hosts = [
-        "https://pipedapi.kavin.rocks",
-        "https://api.piped.private.coffee",
-        "https://pipedapi.tokhmi.xyz",
-        "https://pipedapi.adminforge.de"
-    ]
-    last_err = "No Piped host responded"
+def try_invidious_pipeline(vid):
+    hosts = get_invidious_hosts()
+    last_err = "No Invidious host responded"
 
-    for host in piped_hosts:
+    for host in hosts:
         try:
-            req = urllib.request.Request(
-                f"{host}/streams/{vid}",
-                headers={"User-Agent": "Mozilla/5.0"}
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            api_url = f"{host}/api/v1/videos/{vid}?fields=adaptiveFormats"
+            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 if resp.status != 200:
                     continue
                 data = json.loads(resp.read().decode("utf-8"))
-                streams = data.get("audioStreams", [])
-                if not streams:
+                formats = data.get("adaptiveFormats", [])
+                if not formats:
                     continue
 
-                # सर्वोत्तम ऑडिओ स्ट्रीम निवडा
-                streams.sort(key=lambda s: s.get("bitrate", 0), reverse=True)
-                audio_url = streams[0].get("url", "")
-                if not audio_url:
-                    continue
+                # सर्वोत्तम ऑडिओ itag निवडा (प्राधान्य: 140 m4a किंवा 251 opus)
+                chosen_itag = "140"
+                available_itags = [str(f.get("itag", "")) for f in formats if "audio" in f.get("type", "")]
+                if "140" in available_itags:
+                    chosen_itag = "140"
+                elif "251" in available_itags:
+                    chosen_itag = "251"
+                elif available_itags:
+                    chosen_itag = available_itags[0]
+
+                proxy_stream_url = f"{host}/latest_version?id={vid}&itag={chosen_itag}&local=true"
 
                 ffmpeg_cmd = [
                     "ffmpeg",
                     "-loglevel", "error",
+                    "-user_agent", "Mozilla/5.0",
                     "-reconnect", "1",
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
-                    "-i", audio_url,
+                    "-i", proxy_stream_url,
                     "-vn",
                     "-ar", "44100",
                     "-ac", "2",
@@ -154,13 +179,13 @@ def try_piped_pipeline(vid):
                 ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 first_chunk = ff_proc.stdout.read(4096)
                 if first_chunk:
-                    print(f"Streaming via Piped fallback: {host}")
+                    print(f"Streaming via Invidious proxy: {host} (itag={chosen_itag})")
                     return None, ff_proc, first_chunk, ""
 
                 ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
                 ff_proc.kill()
                 ff_proc.wait()
-                last_err = f"{host}: {ff_err[-200:]}"
+                last_err = f"{host}: {ff_err[-180:]}"
         except Exception as e:
             last_err = f"{host}: {e}"
             continue
@@ -176,14 +201,14 @@ def yt_stream():
     video_url = f"https://www.youtube.com/watch?v={vid}"
     print(f"Starting stream for: {video_url}")
 
-    # टप्पा १: PO Token सह mweb/web क्लायंटद्वारे थेट प्रयत्न
+    # टप्पा १: ios/mediaconnect क्लायंटद्वारे प्रयत्न
     yt_proc, ff_proc, first_chunk, err1 = try_ytdlp_pipeline(video_url)
 
-    # टप्पा २: Render च्या IP ला YouTube ने रोखल्यास Clean-IP Piped सर्व्हरचा वापर
+    # टप्पा २: Render IP ब्लॉक असल्यास सक्रिय Invidious Proxy सर्व्हरचा वापर
     err2 = ""
     if not first_chunk:
-        print("Primary yt-dlp failed, trying Piped fallback...")
-        yt_proc, ff_proc, first_chunk, err2 = try_piped_pipeline(vid)
+        print("Primary yt-dlp failed, trying Invidious proxy fallback...")
+        yt_proc, ff_proc, first_chunk, err2 = try_invidious_pipeline(vid)
 
     if not first_chunk:
         full_err = f"[1: {err1}] | [2: {err2}]"
