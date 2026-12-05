@@ -1,10 +1,18 @@
 import os
 import subprocess
 import json
+import urllib.request
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 COOKIES_PATH = "/tmp/cookies.txt"
+
+def check_pot_server():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=1) as r:
+            return r.status == 200
+    except Exception:
+        return False
 
 def get_cookie_args():
     cookies_data = os.environ.get("YT_COOKIES", "").strip()
@@ -16,11 +24,10 @@ def get_cookie_args():
 
 @app.route("/")
 def home():
-    has_cookies = bool(os.environ.get("YT_COOKIES", "").strip())
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
-        "cookies_loaded": has_cookies
+        "pot_server_active": check_pot_server()
     })
 
 @app.route("/yt_search")
@@ -37,7 +44,6 @@ def yt_search():
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
-        *get_cookie_args(),
         "--playlist-end", "10",
         target
     ]
@@ -70,25 +76,18 @@ def yt_search():
         print("Search Exception:", e)
         return jsonify([])
 
-@app.route("/yt_stream")
-def yt_stream():
-    vid = request.args.get("id", "").strip()
-    if not vid:
-        return "Missing video ID", 400
-
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting piped stream for: {video_url}")
-
-    cookie_args = get_cookie_args()
-    client_args = [] if cookie_args else ["--extractor-args", "youtube:player_client=android_vr,web_safari"]
+def start_audio_pipeline(video_url, use_cookies=False):
+    if use_cookies:
+        extra_args = [*get_cookie_args(), "--extractor-args", "youtube:player_client=web_safari"]
+    else:
+        extra_args = ["--extractor-args", "youtube:player_client=mweb,tv,android_vr"]
 
     yt_cmd = [
         "yt-dlp",
         "--force-ipv4",
         "--no-progress",
         "--no-playlist",
-        *cookie_args,
-        *client_args,
+        *extra_args,
         "-f", "ba/b",
         "-o", "-",
         video_url
@@ -111,15 +110,38 @@ def yt_stream():
     yt_proc.stdout.close()
 
     first_chunk = ff_proc.stdout.read(4096)
+    if first_chunk:
+        return yt_proc, ff_proc, first_chunk, ""
+
+    yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+    ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+    yt_proc.kill()
+    ff_proc.kill()
+    yt_proc.wait()
+    ff_proc.wait()
+    err_msg = yt_err[-500:] if yt_err else ff_err[-500:]
+    return None, None, None, err_msg
+
+@app.route("/yt_stream")
+def yt_stream():
+    vid = request.args.get("id", "").strip()
+    if not vid:
+        return "Missing video ID", 400
+
+    video_url = f"https://www.youtube.com/watch?v={vid}"
+    print(f"Starting piped stream for: {video_url}")
+
+    # टप्पा १: PO Token सह कुकीजशिवाय प्रयत्न करा (403 टाळण्यासाठी)
+    yt_proc, ff_proc, first_chunk, err_msg = start_audio_pipeline(video_url, use_cookies=False)
+
+    # टप्पा २: गरज पडल्यास कुकीजसह बॅकअप प्रयत्न
+    if not first_chunk and os.environ.get("YT_COOKIES", "").strip():
+        print("Retrying with cookies fallback...")
+        yt_proc, ff_proc, first_chunk, err_msg = start_audio_pipeline(video_url, use_cookies=True)
+
     if not first_chunk:
-        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-        yt_proc.kill()
-        ff_proc.kill()
-        print("YT-DLP Error:", yt_err)
-        print("FFMPEG Error:", ff_err)
-        err_tail = yt_err[-500:] if yt_err else ff_err[-500:]
-        return f"Stream failed: {err_tail}", 500
+        print("Stream failed:", err_msg)
+        return f"Stream failed: {err_msg}", 500
 
     def generate():
         try:
