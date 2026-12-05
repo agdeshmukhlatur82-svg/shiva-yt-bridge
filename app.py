@@ -157,9 +157,10 @@ def yt_stream():
             "--no-playlist",
             "--no-warnings",
             "--socket-timeout", "15",
+            "--extractor-args", "youtube:player_client=web_safari,tv,web",
             *get_proxy_args(),
             *cookie_args,
-            "-f", "wa/ba/b",
+            "-f", "bestaudio/best",
             "-o", "-",
             video_url
         ]
