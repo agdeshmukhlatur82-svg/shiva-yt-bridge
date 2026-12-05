@@ -71,49 +71,44 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-
-    yt_cmd = [
-        "yt-dlp",
-        "--force-ipv4",
-        "--no-progress",
-        "--no-playlist",
-        *get_proxy_args(),
-        "-f", "ba/b",
-        "-o", "-",
-        video_url
-    ]
-
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-loglevel", "error",
-        "-i", "pipe:0",
-        "-vn",
-        "-ar", "44100",
-        "-ac", "2",
-        "-b:a", "128k",
-        "-f", "mp3",
-        "pipe:1"
-    ]
-
-    yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    yt_proc.stdout.close()
-
-    first_chunk = ff_proc.stdout.read(4096)
-    if not first_chunk:
-        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-        yt_proc.kill()
-        ff_proc.kill()
-        err_msg = yt_err[-400:] if yt_err else ff_err[-400:]
-        return f"Stream failed: {err_msg}", 500
+    print(f"Streaming immediate response for: {video_url}")
 
     def generate():
+        yt_cmd = [
+            "yt-dlp",
+            "--force-ipv4",
+            "--no-progress",
+            "--no-playlist",
+            *get_proxy_args(),
+            "-f", "ba/b",
+            "-o", "-",
+            video_url
+        ]
+
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-loglevel", "error",
+            "-fflags", "+nobuffer",
+            "-i", "pipe:0",
+            "-vn",
+            "-ar", "44100",
+            "-ac", "2",
+            "-b:a", "96k",
+            "-f", "mp3",
+            "pipe:1"
+        ]
+
+        yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        yt_proc.stdout.close()
+
         try:
-            yield first_chunk
             while True:
-                chunk = ff_proc.stdout.read(4096)
+                chunk = ff_proc.stdout.read(2048)
                 if not chunk:
+                    yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    if yt_err:
+                        print("YT-DLP stderr:", yt_err[-300:])
                     break
                 yield chunk
         finally:
@@ -124,7 +119,8 @@ def yt_stream():
 
     headers = {
         "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no"
+        "X-Accel-Buffering": "no",
+        "icy-name": "Shiva YouTube Audio"
     }
     return Response(stream_with_context(generate()), mimetype="audio/mpeg", headers=headers)
 
