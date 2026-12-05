@@ -4,10 +4,24 @@ import json
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
+COOKIES_PATH = "/tmp/cookies.txt"
+
+def get_cookie_args():
+    cookies_data = os.environ.get("YT_COOKIES", "").strip()
+    if cookies_data:
+        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+            f.write(cookies_data + "\n")
+        return ["--cookies", COOKIES_PATH]
+    return []
 
 @app.route("/")
 def home():
-    return jsonify({"status": "running", "service": "Shiva YouTube Audio Bridge"})
+    has_cookies = bool(os.environ.get("YT_COOKIES", "").strip())
+    return jsonify({
+        "status": "running",
+        "service": "Shiva YouTube Audio Bridge",
+        "cookies_loaded": has_cookies
+    })
 
 @app.route("/yt_search")
 def yt_search():
@@ -23,6 +37,7 @@ def yt_search():
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
+        *get_cookie_args(),
         "--playlist-end", "10",
         target
     ]
@@ -30,7 +45,7 @@ def yt_search():
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if res.returncode != 0 or not res.stdout.strip():
-            print("Search stderr:", res.stderr)
+            print("Search stderr:", res.stderr[-500:])
             return jsonify([])
 
         data = json.loads(res.stdout)
@@ -64,13 +79,17 @@ def yt_stream():
     video_url = f"https://www.youtube.com/watch?v={vid}"
     print(f"Starting piped stream for: {video_url}")
 
+    cookie_args = get_cookie_args()
+    client_args = [] if cookie_args else ["--extractor-args", "youtube:player_client=android_vr,web_safari"]
+
     yt_cmd = [
         "yt-dlp",
         "--force-ipv4",
-        "--extractor-args", "youtube:player_client=android_vr,tv,web_safari",
-        "-f", "ba/b",
+        "--no-progress",
         "--no-playlist",
-        "--no-warnings",
+        *cookie_args,
+        *client_args,
+        "-f", "ba/b",
         "-o", "-",
         video_url
     ]
@@ -93,13 +112,14 @@ def yt_stream():
 
     first_chunk = ff_proc.stdout.read(4096)
     if not first_chunk:
-        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore")
-        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore")
+        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
         yt_proc.kill()
         ff_proc.kill()
         print("YT-DLP Error:", yt_err)
         print("FFMPEG Error:", ff_err)
-        return f"Stream failed: {yt_err[:350]}", 500
+        err_tail = yt_err[-500:] if yt_err else ff_err[-500:]
+        return f"Stream failed: {err_tail}", 500
 
     def generate():
         try:
