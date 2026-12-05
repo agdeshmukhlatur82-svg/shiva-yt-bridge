@@ -8,8 +8,25 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-# 44100 Hz, Stereo, 96 kbps चा अचूक 313-byte शांत MP3 फ्रेम
-SILENT_MP3_FRAME = b"\xff\xfb\x70\x00" + (b"\x00" * 309)
+def build_valid_silent_mp3():
+    try:
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", "0.5",
+            "-ar", "44100", "-ac", "2", "-b:a", "96k",
+            "-write_xing", "0", "-id3v2_version", "0",
+            "-f", "mp3", "pipe:1"
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=5)
+        if res.returncode == 0 and len(res.stdout) > 300:
+            return res.stdout
+    except Exception as e:
+        print("Silent MP3 gen warning:", e)
+    return b""
+
+# सर्व्हर सुरू होतानाच ०.५ सेकंदाचा अस्सल शांत MP3 तुकडा तयार ठेवा
+VALID_SILENT_MP3 = build_valid_silent_mp3()
 
 def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
@@ -21,31 +38,9 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
-        "proxy_configured": has_proxy
+        "proxy_configured": has_proxy,
+        "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
-
-@app.route("/yt_debug")
-def yt_debug():
-    vid = request.args.get("id", "dQw4w9WgXcQ").strip()
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    cmd = [
-        "yt-dlp",
-        "--force-ipv4",
-        "--no-playlist",
-        "--simulate",
-        "--print", "%(title)s | %(duration)s sec",
-        *get_proxy_args(),
-        video_url
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        return jsonify({
-            "returncode": res.returncode,
-            "stdout": res.stdout.strip(),
-            "stderr": res.stderr.strip()[-400:]
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 @app.route("/yt_search")
 def yt_search():
@@ -100,7 +95,7 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting raw radio-style MP3 stream for: {video_url}")
+    print(f"Starting valid MP3 stream for: {video_url}")
 
     def generate():
         yt_cmd = [
@@ -160,14 +155,14 @@ def yt_stream():
                         break
                     while not stop_event.is_set():
                         try:
-                            audio_queue.put(chunk, timeout=0.4)
+                            audio_queue.put(chunk, timeout=0.5)
                             break
                         except queue.Full:
                             continue
             finally:
                 while not stop_event.is_set():
                     try:
-                        audio_queue.put(None, timeout=0.4)
+                        audio_queue.put(None, timeout=0.5)
                         break
                     except queue.Full:
                         continue
@@ -183,7 +178,7 @@ def yt_stream():
                     print("Timeout waiting for real audio")
                     return
                 try:
-                    item = audio_queue.get(timeout=0.4)
+                    item = audio_queue.get(timeout=0.5)
                     if item is None:
                         if err_lines:
                             print("YT-DLP Error:", " | ".join(err_lines))
@@ -191,7 +186,8 @@ def yt_stream():
                     yield item
                     started_real_audio = True
                 except queue.Empty:
-                    yield SILENT_MP3_FRAME * 12
+                    if VALID_SILENT_MP3:
+                        yield VALID_SILENT_MP3
 
             while True:
                 item = audio_queue.get()
@@ -206,7 +202,6 @@ def yt_stream():
             yt_proc.wait()
 
     headers = {
-        "Accept-Ranges": "none",
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
         "icy-name": "Shiva YouTube Audio"
