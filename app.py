@@ -1,49 +1,21 @@
 import os
 import subprocess
 import json
-import urllib.request
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-STATIC_INVIDIOUS_HOSTS = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yt.artemislena.eu",
-    "https://invidious.protokolla.fi",
-    "https://invidious.privacyredirect.com",
-    "https://iv.datura.network"
-]
-
-def get_invidious_hosts():
-    hosts = list(STATIC_INVIDIOUS_HOSTS)
-    try:
-        req = urllib.request.Request(
-            "https://api.invidious.io/instances.json?sort_by=health",
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                for item in data:
-                    if isinstance(item, list) and len(item) >= 2 and isinstance(item[1], dict):
-                        meta = item[1]
-                        if meta.get("type") == "https" and meta.get("api") is True:
-                            uri = meta.get("uri", "").rstrip("/")
-                            if uri and uri not in hosts:
-                                hosts.append(uri)
-                            if len(hosts) >= 12:
-                                break
-    except Exception:
-        pass
-    return hosts
+def get_proxy_args():
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    return ["--proxy", proxy] if proxy else []
 
 @app.route("/")
 def home():
+    has_proxy = bool(os.environ.get("YT_PROXY", "").strip())
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
-        "mode": "yt-dlp + invidious-proxy"
+        "proxy_configured": has_proxy
     })
 
 @app.route("/yt_search")
@@ -60,6 +32,7 @@ def yt_search():
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
+        *get_proxy_args(),
         "--playlist-end", "10",
         target
     ]
@@ -67,7 +40,6 @@ def yt_search():
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if res.returncode != 0 or not res.stdout.strip():
-            print("Search stderr:", res.stderr[-500:])
             return jsonify([])
 
         data = json.loads(res.stdout)
@@ -92,13 +64,20 @@ def yt_search():
         print("Search Exception:", e)
         return jsonify([])
 
-def try_ytdlp_pipeline(video_url):
+@app.route("/yt_stream")
+def yt_stream():
+    vid = request.args.get("id", "").strip()
+    if not vid:
+        return "Missing video ID", 400
+
+    video_url = f"https://www.youtube.com/watch?v={vid}"
+
     yt_cmd = [
         "yt-dlp",
         "--force-ipv4",
         "--no-progress",
         "--no-playlist",
-        "--extractor-args", "youtube:player_client=ios,mediaconnect",
+        *get_proxy_args(),
         "-f", "ba/b",
         "-o", "-",
         video_url
@@ -121,99 +100,13 @@ def try_ytdlp_pipeline(video_url):
     yt_proc.stdout.close()
 
     first_chunk = ff_proc.stdout.read(4096)
-    if first_chunk:
-        return yt_proc, ff_proc, first_chunk, ""
-
-    yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-    ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-    yt_proc.kill()
-    ff_proc.kill()
-    yt_proc.wait()
-    ff_proc.wait()
-    err_msg = yt_err[-300:] if yt_err else ff_err[-300:]
-    return None, None, None, err_msg
-
-def try_invidious_pipeline(vid):
-    hosts = get_invidious_hosts()
-    last_err = "No Invidious host responded"
-
-    for host in hosts:
-        try:
-            api_url = f"{host}/api/v1/videos/{vid}?fields=adaptiveFormats"
-            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status != 200:
-                    continue
-                data = json.loads(resp.read().decode("utf-8"))
-                formats = data.get("adaptiveFormats", [])
-                if not formats:
-                    continue
-
-                # सर्वोत्तम ऑडिओ itag निवडा (प्राधान्य: 140 m4a किंवा 251 opus)
-                chosen_itag = "140"
-                available_itags = [str(f.get("itag", "")) for f in formats if "audio" in f.get("type", "")]
-                if "140" in available_itags:
-                    chosen_itag = "140"
-                elif "251" in available_itags:
-                    chosen_itag = "251"
-                elif available_itags:
-                    chosen_itag = available_itags[0]
-
-                proxy_stream_url = f"{host}/latest_version?id={vid}&itag={chosen_itag}&local=true"
-
-                ffmpeg_cmd = [
-                    "ffmpeg",
-                    "-loglevel", "error",
-                    "-user_agent", "Mozilla/5.0",
-                    "-reconnect", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5",
-                    "-i", proxy_stream_url,
-                    "-vn",
-                    "-ar", "44100",
-                    "-ac", "2",
-                    "-b:a", "128k",
-                    "-f", "mp3",
-                    "pipe:1"
-                ]
-                ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                first_chunk = ff_proc.stdout.read(4096)
-                if first_chunk:
-                    print(f"Streaming via Invidious proxy: {host} (itag={chosen_itag})")
-                    return None, ff_proc, first_chunk, ""
-
-                ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                ff_proc.kill()
-                ff_proc.wait()
-                last_err = f"{host}: {ff_err[-180:]}"
-        except Exception as e:
-            last_err = f"{host}: {e}"
-            continue
-
-    return None, None, None, last_err
-
-@app.route("/yt_stream")
-def yt_stream():
-    vid = request.args.get("id", "").strip()
-    if not vid:
-        return "Missing video ID", 400
-
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    print(f"Starting stream for: {video_url}")
-
-    # टप्पा १: ios/mediaconnect क्लायंटद्वारे प्रयत्न
-    yt_proc, ff_proc, first_chunk, err1 = try_ytdlp_pipeline(video_url)
-
-    # टप्पा २: Render IP ब्लॉक असल्यास सक्रिय Invidious Proxy सर्व्हरचा वापर
-    err2 = ""
     if not first_chunk:
-        print("Primary yt-dlp failed, trying Invidious proxy fallback...")
-        yt_proc, ff_proc, first_chunk, err2 = try_invidious_pipeline(vid)
-
-    if not first_chunk:
-        full_err = f"[1: {err1}] | [2: {err2}]"
-        print("All stream methods failed:", full_err)
-        return f"Stream failed: {full_err}", 500
+        yt_err = yt_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+        ff_err = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+        yt_proc.kill()
+        ff_proc.kill()
+        err_msg = yt_err[-400:] if yt_err else ff_err[-400:]
+        return f"Stream failed: {err_msg}", 500
 
     def generate():
         try:
@@ -224,12 +117,10 @@ def yt_stream():
                     break
                 yield chunk
         finally:
-            if ff_proc:
-                ff_proc.kill()
-                ff_proc.wait()
-            if yt_proc:
-                yt_proc.kill()
-                yt_proc.wait()
+            ff_proc.kill()
+            yt_proc.kill()
+            ff_proc.wait()
+            yt_proc.wait()
 
     headers = {
         "Cache-Control": "no-cache",
