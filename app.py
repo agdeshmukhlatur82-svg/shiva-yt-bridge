@@ -154,12 +154,18 @@ def tts_endpoint():
         mp3_data = synthesize_edge_tts(clean_text, voice=voice.strip() or "mr-IN-ManoharNeural")
         if not mp3_data:
             return "TTS generation failed", 502
+
+        def generate_tts():
+            for i in range(0, len(mp3_data), 2048):
+                yield mp3_data[i:i + 2048]
+
         return Response(
-            mp3_data,
+            stream_with_context(generate_tts()),
             mimetype="audio/mpeg",
             headers={
-                "Content-Length": str(len(mp3_data)),
-                "Cache-Control": "no-cache"
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "close"
             }
         )
     except Exception as e:
