@@ -10,7 +10,7 @@ RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.
     && npx tsc
 
 WORKDIR /app
-RUN pip install --no-cache-dir -U flask "yt-dlp[default]" bgutil-ytdlp-pot-provider
+RUN pip install --no-cache-dir -U flask "yt-dlp[default]" edge-tts bgutil-ytdlp-pot-provider
 
 COPY app.py .
 
