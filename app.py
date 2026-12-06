@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import asyncio
 import subprocess
 import json
 import threading
@@ -11,6 +12,11 @@ import traceback
 import urllib.request
 import urllib.parse
 from flask import Flask, request, jsonify, Response, stream_with_context
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 app = Flask(__name__)
 
@@ -56,6 +62,29 @@ def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
     return ["--proxy", proxy] if proxy else []
 
+def clean_tts_text(raw_text):
+    if not raw_text:
+        return ""
+    t = re.sub(r"[*#`_~]+", " ", raw_text)
+    t = re.sub(r"[^\w\s\u0900-\u097F.,?!:;\"'()\-/]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:1000]
+
+def synthesize_edge_tts(text, voice="mr-IN-ManoharNeural"):
+    async def _run():
+        communicate = edge_tts.Communicate(text, voice)
+        audio_chunks = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_chunks.extend(chunk["data"])
+        return bytes(audio_chunks)
+
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(_run())
+    finally:
+        loop.close()
+
 def fetch_video_meta(vid):
     cached = META_CACHE.get(vid, {})
     title = cached.get("title", "")
@@ -80,7 +109,6 @@ def fetch_video_meta(vid):
 def clean_search_title(title):
     if not title:
         return ""
-    # कंसातील शब्द न वगळता फक्त कंस आणि चिन्हे काढून शब्द सुरक्षित ठेवणे
     t = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", title)
     t = re.sub(
         r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from)\b",
@@ -98,10 +126,45 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
+        "tts_ready": edge_tts is not None,
+        "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": has_proxy,
         "cached_tracks": len(META_CACHE),
         "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
+
+@app.route("/tts", methods=["GET", "POST"])
+def tts_endpoint():
+    if edge_tts is None:
+        return "edge-tts not installed", 500
+
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        raw_text = data.get("text") or request.form.get("text", "")
+        voice = data.get("voice") or request.form.get("voice") or "mr-IN-ManoharNeural"
+    else:
+        raw_text = request.args.get("text", "")
+        voice = request.args.get("voice", "mr-IN-ManoharNeural")
+
+    clean_text = clean_tts_text(raw_text)
+    if not clean_text:
+        return "Empty text", 400
+
+    try:
+        mp3_data = synthesize_edge_tts(clean_text, voice=voice.strip() or "mr-IN-ManoharNeural")
+        if not mp3_data:
+            return "TTS generation failed", 502
+        return Response(
+            mp3_data,
+            mimetype="audio/mpeg",
+            headers={
+                "Content-Length": str(len(mp3_data)),
+                "Cache-Control": "no-cache"
+            }
+        )
+    except Exception as e:
+        print("TTS Error:", e)
+        return f"TTS Error: {e}", 500
 
 @app.route("/yt_last_log")
 def yt_last_log():
