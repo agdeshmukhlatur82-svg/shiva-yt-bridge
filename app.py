@@ -8,23 +8,18 @@ import time
 import base64
 import shutil
 import uuid
+import traceback
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-def update_ytdlp():
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp"],
-            timeout=30
-        )
-        print("yt-dlp updated successfully")
-    except Exception as e:
-        print("yt-dlp update warning:", e)
-
-update_ytdlp()
-
 MASTER_COOKIE_FILE = "/tmp/yt_cookies_master.txt"
+
+def get_ytdlp_cmd():
+    yt_bin = shutil.which("yt-dlp")
+    if yt_bin:
+        return [yt_bin]
+    return [sys.executable, "-m", "yt_dlp"]
 
 def init_cookies():
     b64 = os.environ.get("YT_COOKIES_B64", "").strip()
@@ -43,7 +38,6 @@ COOKIES_READY = init_cookies()
 LAST_LOG = {
     "vid": "",
     "status": "idle",
-    "client_used": "tv,tv_embedded,web_safari",
     "real_audio_started": False,
     "real_bytes_sent": 0,
     "wait_seconds": 0.0,
@@ -60,7 +54,7 @@ def build_valid_silent_mp3():
             "-write_xing", "0", "-id3v2_version", "0",
             "-f", "mp3", "pipe:1"
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=5)
+        res = subprocess.run(cmd, capture_output=True, timeout=8)
         if res.returncode == 0 and len(res.stdout) > 300:
             return res.stdout
     except Exception as e:
@@ -83,11 +77,11 @@ def make_temp_cookie_args():
 @app.route("/")
 def home():
     has_proxy = bool(os.environ.get("YT_PROXY", "").strip())
-    ver = ""
+    ver = "unknown"
     try:
-        ver = subprocess.check_output(["yt-dlp", "--version"], text=True, timeout=5).strip()
-    except Exception:
-        pass
+        ver = subprocess.check_output([*get_ytdlp_cmd(), "--version"], text=True, timeout=5).strip()
+    except Exception as e:
+        ver = f"error: {e}"
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
@@ -101,38 +95,6 @@ def home():
 def yt_last_log():
     return jsonify(LAST_LOG)
 
-@app.route("/yt_test")
-def yt_test():
-    vid = request.args.get("id", "dQw4w9WgXcQ").strip()
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    cookie_args, tmp_cookie = make_temp_cookie_args()
-    cmd = [
-        "yt-dlp",
-        "--force-ipv4",
-        "--no-playlist",
-        "--simulate",
-        "--print", "%(title)s | %(ext)s | %(abr)s kbps",
-        "--extractor-args", "youtube:player_client=tv,tv_embedded,web_safari;fetch_pot=never",
-        *get_proxy_args(),
-        *cookie_args,
-        "-f", "bestaudio/best",
-        video_url
-    ]
-    try:
-        t0 = time.time()
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        return jsonify({
-            "seconds": round(time.time() - t0, 1),
-            "returncode": res.returncode,
-            "stdout": res.stdout.strip(),
-            "stderr": res.stderr.strip()[-500:]
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-    finally:
-        if tmp_cookie and os.path.exists(tmp_cookie):
-            os.remove(tmp_cookie)
-
 @app.route("/yt_search")
 def yt_search():
     q = request.args.get("q", "").strip()
@@ -143,7 +105,7 @@ def yt_search():
     cookie_args, tmp_cookie = make_temp_cookie_args()
 
     cmd = [
-        "yt-dlp",
+        *get_ytdlp_cmd(),
         "--force-ipv4",
         "--flat-playlist",
         "--dump-single-json",
@@ -182,7 +144,10 @@ def yt_search():
         return jsonify([])
     finally:
         if tmp_cookie and os.path.exists(tmp_cookie):
-            os.remove(tmp_cookie)
+            try:
+                os.remove(tmp_cookie)
+            except Exception:
+                pass
 
 @app.route("/yt_stream")
 def yt_stream():
@@ -194,7 +159,6 @@ def yt_stream():
     LAST_LOG.update({
         "vid": vid,
         "status": "connecting",
-        "client_used": "tv,tv_embedded,web_safari",
         "real_audio_started": False,
         "real_bytes_sent": 0,
         "wait_seconds": 0.0,
@@ -203,83 +167,86 @@ def yt_stream():
 
     def generate():
         cookie_args, tmp_cookie = make_temp_cookie_args()
-        yt_cmd = [
-            "yt-dlp",
-            "--force-ipv4",
-            "--no-progress",
-            "--no-playlist",
-            "--no-warnings",
-            "--socket-timeout", "15",
-            "--extractor-args", "youtube:player_client=tv,tv_embedded,web_safari;fetch_pot=never",
-            *get_proxy_args(),
-            *cookie_args,
-            "-f", "bestaudio/best",
-            "-o", "-",
-            video_url
-        ]
-
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-loglevel", "error",
-            "-probesize", "32768",
-            "-analyzeduration", "500000",
-            "-fflags", "+nobuffer",
-            "-i", "pipe:0",
-            "-vn",
-            "-ar", "44100",
-            "-ac", "2",
-            "-b:a", "64k",
-            "-write_xing", "0",
-            "-id3v2_version", "0",
-            "-f", "mp3",
-            "pipe:1"
-        ]
-
-        yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        yt_proc.stdout.close()
-
-        audio_queue = queue.Queue(maxsize=64)
+        yt_proc = None
+        ff_proc = None
         stop_event = threading.Event()
-        err_lines = []
 
-        def stderr_drain():
-            try:
-                for line in iter(yt_proc.stderr.readline, b""):
-                    if stop_event.is_set():
-                        break
-                    txt = line.decode("utf-8", errors="ignore").strip()
-                    if txt:
-                        err_lines.append(txt)
-                        if len(err_lines) > 8:
-                            err_lines.pop(0)
-            except Exception:
-                pass
+        try:
+            yt_cmd = [
+                *get_ytdlp_cmd(),
+                "--force-ipv4",
+                "--no-progress",
+                "--no-playlist",
+                "--no-warnings",
+                "--socket-timeout", "15",
+                "--extractor-args", "youtube:player_client=tv,mweb,web;fetch_pot=never",
+                *get_proxy_args(),
+                *cookie_args,
+                "-f", "bestaudio/best",
+                "-o", "-",
+                video_url
+            ]
 
-        def reader_worker():
-            try:
-                while not stop_event.is_set():
-                    chunk = ff_proc.stdout.read(2048)
-                    if not chunk:
-                        break
+            ffmpeg_cmd = [
+                "ffmpeg",
+                "-loglevel", "error",
+                "-probesize", "32768",
+                "-analyzeduration", "500000",
+                "-fflags", "+nobuffer",
+                "-i", "pipe:0",
+                "-vn",
+                "-ar", "44100",
+                "-ac", "2",
+                "-b:a", "64k",
+                "-write_xing", "0",
+                "-id3v2_version", "0",
+                "-f", "mp3",
+                "pipe:1"
+            ]
+
+            yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            yt_proc.stdout.close()
+
+            audio_queue = queue.Queue(maxsize=64)
+            err_lines = []
+
+            def stderr_drain():
+                try:
+                    for line in iter(yt_proc.stderr.readline, b""):
+                        if stop_event.is_set():
+                            break
+                        txt = line.decode("utf-8", errors="ignore").strip()
+                        if txt:
+                            err_lines.append(txt)
+                            if len(err_lines) > 10:
+                                err_lines.pop(0)
+                except Exception:
+                    pass
+
+            def reader_worker():
+                try:
+                    while not stop_event.is_set():
+                        chunk = ff_proc.stdout.read(2048)
+                        if not chunk:
+                            break
+                        while not stop_event.is_set():
+                            try:
+                                audio_queue.put(chunk, timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+                finally:
                     while not stop_event.is_set():
                         try:
-                            audio_queue.put(chunk, timeout=0.5)
+                            audio_queue.put(None, timeout=0.5)
                             break
                         except queue.Full:
                             continue
-            finally:
-                while not stop_event.is_set():
-                    try:
-                        audio_queue.put(None, timeout=0.5)
-                        break
-                    except queue.Full:
-                        continue
 
-        threading.Thread(target=stderr_drain, daemon=True).start()
-        threading.Thread(target=reader_worker, daemon=True).start()
+            threading.Thread(target=stderr_drain, daemon=True).start()
+            threading.Thread(target=reader_worker, daemon=True).start()
 
-        try:
             if VALID_SILENT_MP3:
                 yield VALID_SILENT_MP3 * 4
 
@@ -288,7 +255,7 @@ def yt_stream():
             while not started_real_audio:
                 elapsed = round(time.time() - start_wait, 1)
                 LAST_LOG["wait_seconds"] = elapsed
-                if elapsed > 32:
+                if elapsed > 35:
                     LAST_LOG["status"] = "timeout_waiting_ytdlp"
                     LAST_LOG["error"] = " | ".join(err_lines)
                     return
@@ -318,14 +285,24 @@ def yt_stream():
                     break
                 LAST_LOG["real_bytes_sent"] += len(item)
                 yield item
+
+        except Exception as e:
+            LAST_LOG["status"] = "server_exception"
+            LAST_LOG["error"] = f"{e} | {traceback.format_exc()[-300:]}"
         finally:
             stop_event.set()
-            ff_proc.kill()
-            yt_proc.kill()
-            ff_proc.wait()
-            yt_proc.wait()
+            for proc in (ff_proc, yt_proc):
+                if proc:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
             if tmp_cookie and os.path.exists(tmp_cookie):
-                os.remove(tmp_cookie)
+                try:
+                    os.remove(tmp_cookie)
+                except Exception:
+                    pass
 
     headers = {
         "Cache-Control": "no-cache",
