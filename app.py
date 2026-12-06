@@ -155,23 +155,18 @@ def tts_endpoint():
         if not mp3_data:
             return "TTS generation failed", 502
 
-        def generate_tts():
-            for i in range(0, len(mp3_data), 2048):
-                yield mp3_data[i:i + 2048]
-
         return Response(
-            stream_with_context(generate_tts()),
+            mp3_data,
             mimetype="audio/mpeg",
             headers={
+                "Content-Length": str(len(mp3_data)),
                 "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
                 "Connection": "close"
             }
         )
     except Exception as e:
         print("TTS Error:", e)
         return f"TTS Error: {e}", 500
-
 @app.route("/yt_last_log")
 def yt_last_log():
     return jsonify(LAST_LOG)
