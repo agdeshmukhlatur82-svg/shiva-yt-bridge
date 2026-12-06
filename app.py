@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import uuid
 import asyncio
 import subprocess
 import json
@@ -21,6 +22,13 @@ except ImportError:
 app = Flask(__name__)
 
 META_CACHE = {}
+TTS_CACHE = {}
+
+def cleanup_tts_cache():
+    now = time.time()
+    expired = [k for k, v in TTS_CACHE.items() if now - v[0] > 90]
+    for k in expired:
+        TTS_CACHE.pop(k, None)
 
 def get_ytdlp_cmd():
     yt_bin = shutil.which("yt-dlp")
@@ -62,13 +70,16 @@ def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
     return ["--proxy", proxy] if proxy else []
 
-def clean_tts_text(raw_text):
+def clean_tts_text(raw_text, max_len=2500):
     if not raw_text:
         return ""
     t = re.sub(r"[*#`_~]+", " ", raw_text)
-    t = re.sub(r"[^\w\s\u0900-\u097F.,?!:;\"'()\-/]", " ", t)
+    t = t.replace("।", ". ")
+    t = t.replace(";", ", ").replace(":", ", ")
+    t = re.sub(r"[^\w\s\u0900-\u097F.,?!\"'()\-/]", " ", t)
+    t = re.sub(r"([.,?!])([^\s0-9\u0966-\u096F])", r"\1 \2", t)
     t = re.sub(r"\s+", " ", t).strip()
-    return t[:1000]
+    return t[:max_len]
 
 def synthesize_edge_tts(text, voice="mr-IN-ManoharNeural"):
     async def _run():
@@ -125,13 +136,56 @@ def home():
     has_proxy = bool(os.environ.get("YT_PROXY", "").strip())
     return jsonify({
         "status": "running",
-        "service": "Shiva YouTube Audio Bridge",
+        "service": "Shiva YouTube & TTS Bridge",
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": has_proxy,
         "cached_tracks": len(META_CACHE),
-        "silent_frame_bytes": len(VALID_SILENT_MP3)
+        "cached_tts": len(TTS_CACHE)
     })
+
+@app.route("/tts_prepare", methods=["POST"])
+def tts_prepare():
+    if edge_tts is None:
+        return jsonify({"error": "edge-tts not installed"}), 500
+
+    cleanup_tts_cache()
+    data = request.get_json(silent=True) or {}
+    raw_text = data.get("text") or request.form.get("text", "")
+    voice = data.get("voice") or request.form.get("voice") or "mr-IN-ManoharNeural"
+
+    clean_text = clean_tts_text(raw_text, max_len=2500)
+    if not clean_text:
+        return jsonify({"error": "Empty text"}), 400
+
+    try:
+        mp3_data = synthesize_edge_tts(clean_text, voice=voice.strip() or "mr-IN-ManoharNeural")
+        if not mp3_data:
+            return jsonify({"error": "TTS generation failed"}), 502
+
+        tid = uuid.uuid4().hex[:10]
+        TTS_CACHE[tid] = (time.time(), mp3_data)
+        return jsonify({"id": tid, "bytes": len(mp3_data)})
+    except Exception as e:
+        print("TTS Prepare Error:", e)
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/tts_audio/<tid>.mp3", methods=["GET"])
+def tts_audio(tid):
+    cleanup_tts_cache()
+    item = TTS_CACHE.get(tid)
+    if not item:
+        return "TTS expired or not found", 404
+    mp3_data = item[1]
+    return Response(
+        mp3_data,
+        mimetype="audio/mpeg",
+        headers={
+            "Content-Length": str(len(mp3_data)),
+            "Cache-Control": "no-cache",
+            "Connection": "close"
+        }
+    )
 
 @app.route("/tts", methods=["GET", "POST"])
 def tts_endpoint():
@@ -146,7 +200,7 @@ def tts_endpoint():
         raw_text = request.args.get("text", "")
         voice = request.args.get("voice", "mr-IN-ManoharNeural")
 
-    clean_text = clean_tts_text(raw_text)
+    clean_text = clean_tts_text(raw_text, max_len=1500)
     if not clean_text:
         return "Empty text", 400
 
@@ -154,7 +208,6 @@ def tts_endpoint():
         mp3_data = synthesize_edge_tts(clean_text, voice=voice.strip() or "mr-IN-ManoharNeural")
         if not mp3_data:
             return "TTS generation failed", 502
-
         return Response(
             mp3_data,
             mimetype="audio/mpeg",
@@ -167,6 +220,7 @@ def tts_endpoint():
     except Exception as e:
         print("TTS Error:", e)
         return f"TTS Error: {e}", 500
+
 @app.route("/yt_last_log")
 def yt_last_log():
     return jsonify(LAST_LOG)
