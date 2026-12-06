@@ -14,7 +14,7 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-TITLE_CACHE = {}
+META_CACHE = {}
 
 def get_ytdlp_cmd():
     yt_bin = shutil.which("yt-dlp")
@@ -56,30 +56,40 @@ def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
     return ["--proxy", proxy] if proxy else []
 
-def fetch_video_title(vid):
-    if vid in TITLE_CACHE and TITLE_CACHE[vid]:
-        return TITLE_CACHE[vid]
-    try:
-        oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
-        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            title = data.get("title", "").strip()
-            if title:
-                TITLE_CACHE[vid] = title
-                return title
-    except Exception:
-        pass
-    return ""
+def fetch_video_meta(vid):
+    cached = META_CACHE.get(vid, {})
+    title = cached.get("title", "")
+    author = cached.get("author", "")
+    orig_query = cached.get("query", "")
+
+    if not title:
+        try:
+            oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
+            req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                title = data.get("title", "").strip()
+                author = data.get("author_name", "").strip()
+                if title:
+                    META_CACHE[vid] = {"title": title, "author": author, "query": orig_query}
+        except Exception:
+            pass
+
+    return title, author, orig_query
 
 def clean_search_title(title):
     if not title:
         return ""
-    t = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", title)
-    t = t.replace("|", " ")
-    t = re.sub(r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|jukebox)\b", " ", t, flags=re.I)
+    # कंसातील शब्द न वगळता फक्त कंस आणि चिन्हे काढून शब्द सुरक्षित ठेवणे
+    t = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", title)
+    t = re.sub(
+        r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from)\b",
+        " ",
+        t,
+        flags=re.I
+    )
     words = re.sub(r"\s+", " ", t).strip().split()
-    short_q = " ".join(words[:7])
+    short_q = " ".join(words[:8])
     return short_q if short_q else title[:60]
 
 @app.route("/")
@@ -89,7 +99,7 @@ def home():
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
         "proxy_configured": has_proxy,
-        "cached_titles": len(TITLE_CACHE),
+        "cached_tracks": len(META_CACHE),
         "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
 
@@ -103,7 +113,9 @@ def yt_search():
     if not q:
         return jsonify([])
 
-    target = q if (q.startswith("http://") or q.startswith("https://")) else f"ytsearch10:{q}"
+    is_url = q.startswith("http://") or q.startswith("https://")
+    max_items = 25 if is_url else 10
+    target = q if is_url else f"ytsearch10:{q}"
 
     cmd = [
         *get_ytdlp_cmd(),
@@ -112,12 +124,12 @@ def yt_search():
         "--dump-single-json",
         "--no-warnings",
         *get_proxy_args(),
-        "--playlist-end", "10",
+        "--playlist-end", str(max_items),
         target
     ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         if res.returncode != 0 or not res.stdout.strip():
             return jsonify([])
 
@@ -130,16 +142,17 @@ def yt_search():
                     continue
                 vid = entry.get("id", "")
                 title = entry.get("title", "YouTube Audio")
+                author = entry.get("uploader", "") or entry.get("channel", "")
                 if vid:
-                    TITLE_CACHE[vid] = title
+                    META_CACHE[vid] = {"title": title, "author": author, "query": "" if is_url else q}
                     items.append({"id": vid, "title": title})
         elif data.get("id"):
             vid = data.get("id")
             title = data.get("title", "YouTube Audio")
-            TITLE_CACHE[vid] = title
+            META_CACHE[vid] = {"title": title, "author": "", "query": "" if is_url else q}
             items.append({"id": vid, "title": title})
 
-        return jsonify(items[:10])
+        return jsonify(items[:max_items])
     except Exception as e:
         print("Search Exception:", e)
         return jsonify([])
@@ -238,7 +251,7 @@ def yt_stream():
         return "Missing video ID", 400
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
-    raw_title = fetch_video_title(vid)
+    raw_title, author, orig_query = fetch_video_meta(vid)
     clean_title = clean_search_title(raw_title)
 
     LAST_LOG.update({
@@ -260,7 +273,7 @@ def yt_stream():
             (
                 "youtube_fast",
                 [
-                    "--extractor-args", "youtube:player_client=android_vr;fetch_pot=never",
+                    "--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr;fetch_pot=never",
                     *get_proxy_args(),
                     "-f", "bestaudio/best",
                     video_url
@@ -279,18 +292,36 @@ def yt_stream():
                         "-f", "bestaudio[url!*=preview]/bestaudio/best",
                         f"scsearch5:{clean_title}"
                     ],
-                    20.0
+                    18.0
                 )
             )
+
+        backup_q = clean_search_title(orig_query) or clean_search_title(author)
+        if backup_q and backup_q.lower() != clean_title.lower():
+            stages.append(
+                (
+                    "query_backup_stream",
+                    [
+                        "--match-filter", "duration > 60",
+                        "--max-downloads", "1",
+                        "-f", "bestaudio[url!*=preview]/bestaudio/best",
+                        f"scsearch5:{backup_q}"
+                    ],
+                    15.0
+                )
+            )
+
+        fallback_q = clean_title or backup_q
+        if fallback_q:
             stages.append(
                 (
                     "short_clip_stream",
                     [
                         "--max-downloads", "1",
                         "-f", "bestaudio/best",
-                        f"scsearch2:{clean_title}"
+                        f"scsearch2:{fallback_q}"
                     ],
-                    15.0
+                    12.0
                 )
             )
 
