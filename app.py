@@ -12,7 +12,6 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-# सर्व्हर सुरू होताच yt-dlp नवीनतम आवृत्तीवर अपडेट करा
 def update_ytdlp():
     try:
         subprocess.run(
@@ -44,7 +43,7 @@ COOKIES_READY = init_cookies()
 LAST_LOG = {
     "vid": "",
     "status": "idle",
-    "client_used": "",
+    "client_used": "tv,tv_embedded,web_safari",
     "real_audio_started": False,
     "real_bytes_sent": 0,
     "wait_seconds": 0.0,
@@ -102,6 +101,38 @@ def home():
 def yt_last_log():
     return jsonify(LAST_LOG)
 
+@app.route("/yt_test")
+def yt_test():
+    vid = request.args.get("id", "dQw4w9WgXcQ").strip()
+    video_url = f"https://www.youtube.com/watch?v={vid}"
+    cookie_args, tmp_cookie = make_temp_cookie_args()
+    cmd = [
+        "yt-dlp",
+        "--force-ipv4",
+        "--no-playlist",
+        "--simulate",
+        "--print", "%(title)s | %(ext)s | %(abr)s kbps",
+        "--extractor-args", "youtube:player_client=tv,tv_embedded,web_safari;fetch_pot=never",
+        *get_proxy_args(),
+        *cookie_args,
+        "-f", "bestaudio/best",
+        video_url
+    ]
+    try:
+        t0 = time.time()
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return jsonify({
+            "seconds": round(time.time() - t0, 1),
+            "returncode": res.returncode,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip()[-500:]
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    finally:
+        if tmp_cookie and os.path.exists(tmp_cookie):
+            os.remove(tmp_cookie)
+
 @app.route("/yt_search")
 def yt_search():
     q = request.args.get("q", "").strip()
@@ -153,101 +184,6 @@ def yt_search():
         if tmp_cookie and os.path.exists(tmp_cookie):
             os.remove(tmp_cookie)
 
-def launch_pipeline(video_url, use_cookies, clients):
-    cookie_args, tmp_cookie = make_temp_cookie_args() if use_cookies else ([], None)
-    yt_cmd = [
-        "yt-dlp",
-        "--force-ipv4",
-        "--no-progress",
-        "--no-playlist",
-        "--no-warnings",
-        "--socket-timeout", "15",
-        "--extractor-args", f"youtube:player_client={clients}",
-        *get_proxy_args(),
-        *cookie_args,
-        "-f", "bestaudio/best",
-        "-o", "-",
-        video_url
-    ]
-
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-loglevel", "error",
-        "-probesize", "32768",
-        "-analyzeduration", "500000",
-        "-fflags", "+nobuffer",
-        "-i", "pipe:0",
-        "-vn",
-        "-ar", "44100",
-        "-ac", "2",
-        "-b:a", "64k",
-        "-write_xing", "0",
-        "-id3v2_version", "0",
-        "-f", "mp3",
-        "pipe:1"
-    ]
-
-    yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    yt_proc.stdout.close()
-
-    q = queue.Queue(maxsize=64)
-    stop_ev = threading.Event()
-    err_lines = []
-
-    def stderr_drain():
-        try:
-            for line in iter(yt_proc.stderr.readline, b""):
-                if stop_ev.is_set():
-                    break
-                txt = line.decode("utf-8", errors="ignore").strip()
-                if txt:
-                    err_lines.append(txt)
-                    if len(err_lines) > 8:
-                        err_lines.pop(0)
-        except Exception:
-            pass
-
-    def reader_worker():
-        try:
-            while not stop_ev.is_set():
-                chunk = ff_proc.stdout.read(2048)
-                if not chunk:
-                    break
-                while not stop_ev.is_set():
-                    try:
-                        q.put(chunk, timeout=0.5)
-                        break
-                    except queue.Full:
-                        continue
-        finally:
-            while not stop_ev.is_set():
-                try:
-                    q.put(None, timeout=0.5)
-                    break
-                except queue.Full:
-                    continue
-
-    threading.Thread(target=stderr_drain, daemon=True).start()
-    threading.Thread(target=reader_worker, daemon=True).start()
-
-    def cleanup():
-        stop_ev.set()
-        try:
-            ff_proc.kill()
-            yt_proc.kill()
-            ff_proc.wait()
-            yt_proc.wait()
-        except Exception:
-            pass
-        if tmp_cookie and os.path.exists(tmp_cookie):
-            try:
-                os.remove(tmp_cookie)
-            except Exception:
-                pass
-
-    return q, err_lines, cleanup
-
 @app.route("/yt_stream")
 def yt_stream():
     vid = request.args.get("id", "").strip()
@@ -258,7 +194,7 @@ def yt_stream():
     LAST_LOG.update({
         "vid": vid,
         "status": "connecting",
-        "client_used": "",
+        "client_used": "tv,tv_embedded,web_safari",
         "real_audio_started": False,
         "real_bytes_sent": 0,
         "wait_seconds": 0.0,
@@ -266,61 +202,130 @@ def yt_stream():
     })
 
     def generate():
-        attempts = [
-            ("mweb,tv_embedded", True, "mweb,tv_embedded,default"),
-            ("android_vr,ios", False, "android_vr,ios")
+        cookie_args, tmp_cookie = make_temp_cookie_args()
+        yt_cmd = [
+            "yt-dlp",
+            "--force-ipv4",
+            "--no-progress",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout", "15",
+            "--extractor-args", "youtube:player_client=tv,tv_embedded,web_safari;fetch_pot=never",
+            *get_proxy_args(),
+            *cookie_args,
+            "-f", "bestaudio/best",
+            "-o", "-",
+            video_url
         ]
 
-        if VALID_SILENT_MP3:
-            yield VALID_SILENT_MP3 * 4
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-loglevel", "error",
+            "-probesize", "32768",
+            "-analyzeduration", "500000",
+            "-fflags", "+nobuffer",
+            "-i", "pipe:0",
+            "-vn",
+            "-ar", "44100",
+            "-ac", "2",
+            "-b:a", "64k",
+            "-write_xing", "0",
+            "-id3v2_version", "0",
+            "-f", "mp3",
+            "pipe:1"
+        ]
 
-        global_start = time.time()
-        all_errors = []
+        yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        yt_proc.stdout.close()
 
-        for label, use_cookies, clients in attempts:
-            LAST_LOG["client_used"] = label
-            q, err_lines, cleanup = launch_pipeline(video_url, use_cookies, clients)
-            attempt_start = time.time()
-            started = False
+        audio_queue = queue.Queue(maxsize=64)
+        stop_event = threading.Event()
+        err_lines = []
 
+        def stderr_drain():
             try:
-                while not started:
-                    LAST_LOG["wait_seconds"] = round(time.time() - global_start, 1)
-                    if time.time() - attempt_start > 18:
-                        all_errors.append(f"[{label}] timeout: " + " | ".join(err_lines))
+                for line in iter(yt_proc.stderr.readline, b""):
+                    if stop_event.is_set():
                         break
-                    try:
-                        item = q.get(timeout=0.45)
-                        if item is None:
-                            all_errors.append(f"[{label}] " + " | ".join(err_lines))
-                            break
-                        started = True
-                        LAST_LOG["real_audio_started"] = True
-                        LAST_LOG["status"] = "streaming_audio"
-                        LAST_LOG["real_bytes_sent"] += len(item)
-                        yield item
-                    except queue.Empty:
-                        if VALID_SILENT_MP3:
-                            yield VALID_SILENT_MP3
+                    txt = line.decode("utf-8", errors="ignore").strip()
+                    if txt:
+                        err_lines.append(txt)
+                        if len(err_lines) > 8:
+                            err_lines.pop(0)
+            except Exception:
+                pass
 
-                if started:
-                    while True:
+        def reader_worker():
+            try:
+                while not stop_event.is_set():
+                    chunk = ff_proc.stdout.read(2048)
+                    if not chunk:
+                        break
+                    while not stop_event.is_set():
                         try:
-                            item = q.get(timeout=20)
-                        except queue.Empty:
-                            LAST_LOG["status"] = "midstream_stall"
+                            audio_queue.put(chunk, timeout=0.5)
                             break
-                        if item is None:
-                            LAST_LOG["status"] = "finished"
-                            break
-                        LAST_LOG["real_bytes_sent"] += len(item)
-                        yield item
-                    return
+                        except queue.Full:
+                            continue
             finally:
-                cleanup()
+                while not stop_event.is_set():
+                    try:
+                        audio_queue.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
 
-        LAST_LOG["status"] = "ytdlp_failed"
-        LAST_LOG["error"] = " || ".join(all_errors)
+        threading.Thread(target=stderr_drain, daemon=True).start()
+        threading.Thread(target=reader_worker, daemon=True).start()
+
+        try:
+            if VALID_SILENT_MP3:
+                yield VALID_SILENT_MP3 * 4
+
+            started_real_audio = False
+            start_wait = time.time()
+            while not started_real_audio:
+                elapsed = round(time.time() - start_wait, 1)
+                LAST_LOG["wait_seconds"] = elapsed
+                if elapsed > 32:
+                    LAST_LOG["status"] = "timeout_waiting_ytdlp"
+                    LAST_LOG["error"] = " | ".join(err_lines)
+                    return
+                try:
+                    item = audio_queue.get(timeout=0.45)
+                    if item is None:
+                        LAST_LOG["status"] = "ytdlp_failed"
+                        LAST_LOG["error"] = " | ".join(err_lines)
+                        return
+                    started_real_audio = True
+                    LAST_LOG["real_audio_started"] = True
+                    LAST_LOG["status"] = "streaming_audio"
+                    LAST_LOG["real_bytes_sent"] += len(item)
+                    yield item
+                except queue.Empty:
+                    if VALID_SILENT_MP3:
+                        yield VALID_SILENT_MP3
+
+            while True:
+                try:
+                    item = audio_queue.get(timeout=20)
+                except queue.Empty:
+                    LAST_LOG["status"] = "midstream_stall"
+                    break
+                if item is None:
+                    LAST_LOG["status"] = "finished"
+                    break
+                LAST_LOG["real_bytes_sent"] += len(item)
+                yield item
+        finally:
+            stop_event.set()
+            ff_proc.kill()
+            yt_proc.kill()
+            ff_proc.wait()
+            yt_proc.wait()
+            if tmp_cookie and os.path.exists(tmp_cookie):
+                os.remove(tmp_cookie)
 
     headers = {
         "Cache-Control": "no-cache",
