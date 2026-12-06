@@ -6,9 +6,7 @@ import json
 import threading
 import queue
 import time
-import base64
 import shutil
-import uuid
 import traceback
 import urllib.request
 import urllib.parse
@@ -16,7 +14,6 @@ from flask import Flask, request, jsonify, Response, stream_with_context
 
 app = Flask(__name__)
 
-MASTER_COOKIE_FILE = "/tmp/yt_cookies_master.txt"
 TITLE_CACHE = {}
 
 def get_ytdlp_cmd():
@@ -24,20 +21,6 @@ def get_ytdlp_cmd():
     if yt_bin:
         return [yt_bin]
     return [sys.executable, "-m", "yt_dlp"]
-
-def init_cookies():
-    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
-    if b64:
-        try:
-            raw = base64.b64decode(b64)
-            with open(MASTER_COOKIE_FILE, "wb") as f:
-                f.write(raw)
-            return True
-        except Exception as e:
-            print("Cookie decode error:", e)
-    return False
-
-COOKIES_READY = init_cookies()
 
 LAST_LOG = {
     "vid": "",
@@ -73,13 +56,6 @@ def get_proxy_args():
     proxy = os.environ.get("YT_PROXY", "").strip()
     return ["--proxy", proxy] if proxy else []
 
-def make_temp_cookie_args():
-    if COOKIES_READY and os.path.exists(MASTER_COOKIE_FILE):
-        tmp_path = f"/tmp/cookies_{uuid.uuid4().hex}.txt"
-        shutil.copyfile(MASTER_COOKIE_FILE, tmp_path)
-        return ["--cookies", tmp_path], tmp_path
-    return [], None
-
 def fetch_video_title(vid):
     if vid in TITLE_CACHE and TITLE_CACHE[vid]:
         return TITLE_CACHE[vid]
@@ -102,8 +78,9 @@ def clean_search_title(title):
     t = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", title)
     t = t.replace("|", " ")
     t = re.sub(r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|jukebox)\b", " ", t, flags=re.I)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t[:80] if t else title[:80]
+    words = re.sub(r"\s+", " ", t).strip().split()
+    short_q = " ".join(words[:7])
+    return short_q if short_q else title[:60]
 
 @app.route("/")
 def home():
@@ -112,7 +89,7 @@ def home():
         "status": "running",
         "service": "Shiva YouTube Audio Bridge",
         "proxy_configured": has_proxy,
-        "cookies_configured": COOKIES_READY,
+        "cached_titles": len(TITLE_CACHE),
         "silent_frame_bytes": len(VALID_SILENT_MP3)
     })
 
@@ -174,8 +151,9 @@ def launch_audio_pipeline(yt_args):
         "--no-progress",
         "--no-playlist",
         "--no-warnings",
-        "--socket-timeout", "12",
-        "-f", "bestaudio/best",
+        "--socket-timeout", "15",
+        "--retries", "5",
+        "--fragment-retries", "5",
         "-o", "-",
         *yt_args
     ]
@@ -276,28 +254,51 @@ def yt_stream():
 
     def generate():
         if VALID_SILENT_MP3:
-            yield VALID_SILENT_MP3 * 4
+            yield VALID_SILENT_MP3 * 2
 
         stages = [
-            ("youtube_direct", ["--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr", *get_proxy_args(), video_url], None, 11)
-        ]
-
-        cookie_args, tmp_cookie = make_temp_cookie_args()
-        if cookie_args:
-            stages.append(
-                ("youtube_cookies", ["--extractor-args", "youtube:player_client=web,mweb", *get_proxy_args(), *cookie_args, video_url], tmp_cookie, 11)
+            (
+                "youtube_fast",
+                [
+                    "--extractor-args", "youtube:player_client=android_vr;fetch_pot=never",
+                    *get_proxy_args(),
+                    "-f", "bestaudio/best",
+                    video_url
+                ],
+                4.5
             )
+        ]
 
         if clean_title:
             stages.append(
-                ("audio_fallback", [f"scsearch1:{clean_title}"], None, 15)
+                (
+                    "full_song_stream",
+                    [
+                        "--match-filter", "duration > 60",
+                        "--max-downloads", "1",
+                        "-f", "bestaudio[url!*=preview]/bestaudio/best",
+                        f"scsearch5:{clean_title}"
+                    ],
+                    20.0
+                )
+            )
+            stages.append(
+                (
+                    "short_clip_stream",
+                    [
+                        "--max-downloads", "1",
+                        "-f", "bestaudio/best",
+                        f"scsearch2:{clean_title}"
+                    ],
+                    15.0
+                )
             )
 
         global_start = time.time()
         all_errors = []
 
         try:
-            for stage_name, yt_args, _, max_wait in stages:
+            for stage_name, yt_args, max_wait in stages:
                 LAST_LOG["source_used"] = stage_name
                 q, err_lines, cleanup = launch_audio_pipeline(yt_args)
                 stage_start = time.time()
@@ -326,7 +327,7 @@ def yt_stream():
                     if started:
                         while True:
                             try:
-                                item = q.get(timeout=20)
+                                item = q.get(timeout=30)
                             except queue.Empty:
                                 LAST_LOG["status"] = "midstream_stall"
                                 break
@@ -344,12 +345,6 @@ def yt_stream():
         except Exception as e:
             LAST_LOG["status"] = "server_exception"
             LAST_LOG["error"] = f"{e} | {traceback.format_exc()[-250:]}"
-        finally:
-            if tmp_cookie and os.path.exists(tmp_cookie):
-                try:
-                    os.remove(tmp_cookie)
-                except Exception:
-                    pass
 
     headers = {
         "Cache-Control": "no-cache",
