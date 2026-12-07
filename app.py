@@ -1,6 +1,8 @@
 import os
 import sys
 import re
+import html
+import base64
 import uuid
 import asyncio
 import subprocess
@@ -84,6 +86,136 @@ def extract_youtube_ids(url):
     return vid, plist
 
 
+# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि शोध ---
+_DES_IP = [
+    58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4,
+    62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8,
+    57,49,41,33,25,17,9,1,  59,51,43,35,27,19,11,3,
+    61,53,45,37,29,21,13,5, 63,55,47,39,31,23,15,7
+]
+_DES_FP = [
+    40,8,48,16,56,24,64,32, 39,7,47,15,55,23,63,31,
+    38,6,46,14,54,22,62,30, 37,5,45,13,53,21,61,29,
+    36,4,44,12,52,20,60,28, 35,3,43,11,51,19,59,27,
+    34,2,42,10,50,18,58,26, 33,1,41,9,49,17,57,25
+]
+_DES_E = [
+    32,1,2,3,4,5, 4,5,6,7,8,9, 8,9,10,11,12,13, 12,13,14,15,16,17,
+    16,17,18,19,20,21, 20,21,22,23,24,25, 24,25,26,27,28,29, 28,29,30,31,32,1
+]
+_DES_P = [
+    16,7,20,21,29,12,28,17, 1,15,23,26,5,18,31,10,
+    2,8,24,14,32,27,3,9,    19,13,30,6,22,11,4,25
+]
+_DES_PC1 = [
+    57,49,41,33,25,17,9, 1,58,50,42,34,26,18, 10,2,59,51,43,35,27, 19,11,3,60,52,44,36,
+    63,55,47,39,31,23,15, 7,62,54,46,38,30,22, 14,6,61,53,45,37,29, 21,13,5,28,20,12,4
+]
+_DES_PC2 = [
+    14,17,11,24,1,5, 3,28,15,6,21,10, 23,19,12,4,26,8, 16,7,27,20,13,2,
+    41,52,31,37,47,55, 30,40,51,45,33,48, 44,49,39,56,34,53, 46,42,50,36,29,32
+]
+_DES_SHIFTS = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1]
+_DES_S = [
+    [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7, 0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,
+     4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0, 15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+    [15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10, 3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5,
+     0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15, 13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+    [10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8, 13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,
+     13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7, 1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+    [7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15, 13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,
+     10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4, 3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14],
+    [2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9, 14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,
+     4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14, 11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+    [12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11, 10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,
+     9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6, 4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+    [4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1, 13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,
+     1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2, 6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+    [13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7, 1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,
+     7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8, 2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11]
+]
+
+
+def _des_permute(val, tbl, in_bits):
+    out = 0
+    for bit in tbl:
+        out = (out << 1) | ((val >> (in_bits - bit)) & 1)
+    return out
+
+
+def decrypt_saavn_url(enc_url):
+    try:
+        cipher = base64.b64decode(enc_url)
+        if not cipher or len(cipher) % 8 != 0:
+            return ""
+        key64 = int.from_bytes(b"38346591", "big")
+        key56 = _des_permute(key64, _DES_PC1, 64)
+        c = (key56 >> 28) & 0x0FFFFFFF
+        d = key56 & 0x0FFFFFFF
+        subkeys = []
+        for s in _DES_SHIFTS:
+            c = ((c << s) | (c >> (28 - s))) & 0x0FFFFFFF
+            d = ((d << s) | (d >> (28 - s))) & 0x0FFFFFFF
+            subkeys.append(_des_permute((c << 28) | d, _DES_PC2, 56))
+
+        out = bytearray()
+        for offset in range(0, len(cipher), 8):
+            block = int.from_bytes(cipher[offset:offset + 8], "big")
+            block = _des_permute(block, _DES_IP, 64)
+            l_val = (block >> 32) & 0xFFFFFFFF
+            r_val = block & 0xFFFFFFFF
+            for r in range(15, -1, -1):
+                exp_r = _des_permute(r_val, _DES_E, 32) ^ subkeys[r]
+                s_out = 0
+                for i in range(8):
+                    b6 = (exp_r >> (42 - i * 6)) & 0x3F
+                    row = ((b6 & 0x20) >> 4) | (b6 & 0x01)
+                    col = (b6 >> 1) & 0x0F
+                    s_out = (s_out << 4) | _DES_S[i][row * 16 + col]
+                f = _des_permute(s_out, _DES_P, 32)
+                l_val, r_val = r_val, (l_val ^ f) & 0xFFFFFFFF
+            pre = (r_val << 32) | l_val
+            final_b = _des_permute(pre, _DES_FP, 64)
+            out.extend(final_b.to_bytes(8, "big"))
+
+        pad = out[-1]
+        if 1 <= pad <= 8:
+            out = out[:-pad]
+        url = out.decode("utf-8", errors="ignore").strip()
+        return url if url.startswith("http") else ""
+    except Exception:
+        return ""
+
+
+def search_jiosaavn_track(query):
+    if not query or len(query.strip()) < 2:
+        return ""
+    try:
+        api_url = (
+            "https://www.jiosaavn.com/api.php?__call=search.getResults"
+            "&_format=json&_marker=0&ctx=web6dot0&api_version=4&n=5&p=1&q="
+            + urllib.parse.quote(query.strip())
+        )
+        req = urllib.request.Request(
+            api_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        )
+        with urllib.request.urlopen(req, timeout=7) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            results = data.get("results") or []
+            for item in results:
+                enc = (item.get("more_info") or {}).get("encrypted_media_url", "")
+                if not enc:
+                    enc = item.get("encrypted_media_url", "")
+                if enc:
+                    dec = decrypt_saavn_url(enc)
+                    if dec:
+                        return dec
+    except Exception as e:
+        print("JioSaavn fallback error:", e)
+    return ""
+
+
 def clean_tts_text(raw_text):
     if not raw_text:
         return ""
@@ -160,6 +292,7 @@ def fetch_video_meta(vid):
     author = cached.get("author", "")
     orig_query = cached.get("query", "")
 
+    # १. oEmbed द्वारे शीर्षक मिळवा
     if not title:
         try:
             oembed_url = (
@@ -167,20 +300,46 @@ def fetch_video_meta(vid):
                 f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
             )
             req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                title = data.get("title", "").strip()
-                author = data.get("author_name", "").strip()
-                if title:
-                    META_CACHE[vid] = {"title": title, "author": author, "query": orig_query}
+                title = html.unescape(data.get("title", "")).strip()
+                author = html.unescape(data.get("author_name", "")).strip()
         except Exception:
             pass
+
+    # २. जर Embedding बंद असल्यामुळे oEmbed फेल झाले, तर थेट Watch पेजच्या HTML मधून शीर्षक काढा
+    if not title:
+        try:
+            watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
+            req = urllib.request.Request(
+                watch_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept-Language": "en-US,en;q=0.9"
+                }
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                page_html = resp.read().decode("utf-8", errors="ignore")
+                m = re.search(r'<meta\s+name="title"\s+content="([^"]+)"', page_html, flags=re.I)
+                if not m:
+                    m = re.search(r"<title>(.*?)\s*-\s*YouTube</title>", page_html, flags=re.I | re.S)
+                if m:
+                    cand = html.unescape(m.group(1)).strip()
+                    if cand and cand.lower() != "youtube":
+                        title = cand
+        except Exception as e:
+            print("Watch HTML title fallback warning:", e)
+
+    if title:
+        META_CACHE[vid] = {"title": title, "author": author, "query": orig_query or title}
 
     return title, author, orig_query
 
 
 def clean_search_title(title):
     if not title:
+        return ""
+    if re.match(r"^YouTube\s*\([A-Za-z0-9_-]{11}\)$", title.strip(), flags=re.I):
         return ""
 
     noise_pattern = re.compile(
@@ -189,6 +348,7 @@ def clean_search_title(title):
         flags=re.I
     )
 
+    # आधी स्वच्छ इंग्रजी (ASCII) भाग शोधा
     segments = re.split(r"[\|\-\–\—\[\]\(\)]", title)
     for seg in segments:
         ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
@@ -201,7 +361,14 @@ def clean_search_title(title):
     ascii_all = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", ascii_all)
     ascii_all = noise_pattern.sub(" ", ascii_all)
     words = re.sub(r"\s+", " ", ascii_all).strip().split()
-    return " ".join(words[:6])
+    if len(words) >= 2:
+        return " ".join(words[:6])
+
+    # इंग्रजी शब्द नसल्यास देवनागरी (मराठी/हिंदी) गाण्याचे नाव ठेवा
+    deva_seg = re.split(r"[\|\-\–\—\[\]\(\)]", title)[0]
+    deva_seg = re.sub(r"[^\w\s\u0900-\u097F]", " ", deva_seg)
+    deva_words = re.sub(r"\s+", " ", deva_seg).strip().split()
+    return " ".join(deva_words[:6])
 
 
 @app.route("/")
@@ -346,7 +513,7 @@ def yt_search():
     if is_url and vid_from_url and not plist_from_url:
         title, author, _ = fetch_video_meta(vid_from_url)
         final_title = title or f"YouTube ({vid_from_url})"
-        META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+        META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
         return jsonify([{"id": vid_from_url, "title": final_title}])
 
     # २. जर प्लेलिस्ट लिंक असेल तर yt-dlp ने यादी काढा
@@ -396,11 +563,10 @@ def yt_search():
         if items:
             return jsonify(items[:max_items])
 
-        # जर लिंकमध्ये v= आणि list= दोन्ही असतील आणि प्लेलिस्ट चालली नाही, तर सिंगल व्हिडिओ वाजवा
         if is_url and vid_from_url:
             title, author, _ = fetch_video_meta(vid_from_url)
             final_title = title or f"YouTube ({vid_from_url})"
-            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
             return jsonify([{"id": vid_from_url, "title": final_title}])
 
         return jsonify([])
@@ -409,7 +575,7 @@ def yt_search():
         if is_url and vid_from_url:
             title, author, _ = fetch_video_meta(vid_from_url)
             final_title = title or f"YouTube ({vid_from_url})"
-            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
             return jsonify([{"id": vid_from_url, "title": final_title}])
         return jsonify([])
 
@@ -421,9 +587,9 @@ def launch_audio_pipeline(yt_args):
         "--no-progress",
         "--no-playlist",
         "--no-warnings",
-        "--socket-timeout", "15",
-        "--retries", "4",
-        "--fragment-retries", "4",
+        "--socket-timeout", "12",
+        "--retries", "3",
+        "--fragment-retries", "3",
         "-o", "-",
         *yt_args
     ]
@@ -502,6 +668,74 @@ def launch_audio_pipeline(yt_args):
     return q, err_lines, cleanup
 
 
+def launch_direct_url_pipeline(direct_url):
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-loglevel", "error",
+        "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "-i", direct_url,
+        "-vn",
+        "-ar", "44100",
+        "-ac", "2",
+        "-b:a", "64k",
+        "-write_xing", "0",
+        "-id3v2_version", "0",
+        "-f", "mp3",
+        "pipe:1"
+    ]
+
+    ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    q = queue.Queue(maxsize=64)
+    stop_ev = threading.Event()
+    err_lines = []
+
+    def stderr_drain():
+        try:
+            for line in iter(ff_proc.stderr.readline, b""):
+                if stop_ev.is_set():
+                    break
+                txt = line.decode("utf-8", errors="ignore").strip()
+                if txt:
+                    err_lines.append(txt)
+                    if len(err_lines) > 4:
+                        err_lines.pop(0)
+        except Exception:
+            pass
+
+    def reader_worker():
+        try:
+            while not stop_ev.is_set():
+                chunk = ff_proc.stdout.read(2048)
+                if not chunk:
+                    break
+                while not stop_ev.is_set():
+                    try:
+                        q.put(chunk, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not stop_ev.is_set():
+                try:
+                    q.put(None, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+
+    threading.Thread(target=stderr_drain, daemon=True).start()
+    threading.Thread(target=reader_worker, daemon=True).start()
+
+    def cleanup():
+        stop_ev.set()
+        try:
+            ff_proc.kill()
+            ff_proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    return q, err_lines, cleanup
+
+
 @app.route("/yt_stream")
 def yt_stream():
     vid = request.args.get("id", "").strip()
@@ -530,55 +764,43 @@ def yt_stream():
 
         stages = [
             (
-                "youtube_pot",
+                "youtube_direct",
+                "ytdlp",
                 [
-                    "--extractor-args", "youtube:player_client=web_embedded,tv_simply,mweb",
+                    "--extractor-args", "youtube:player_client=android_vr,tv_simply,web_embedded",
                     *get_proxy_args(),
                     "-f", "bestaudio/best",
                     video_url
                 ],
-                12.0
+                8.0
             )
         ]
 
-        if clean_title:
-            stages.append(
-                (
-                    "full_song_stream",
-                    [
-                        "--match-filter", "duration > 60",
-                        "--max-downloads", "1",
-                        "-f", "bestaudio[url!*=preview]/bestaudio/best",
-                        f"scsearch5:{clean_title}"
-                    ],
-                    15.0
-                )
-            )
+        search_q = clean_title or clean_search_title(orig_query) or clean_search_title(author)
 
-        backup_q = clean_search_title(orig_query) or clean_search_title(author)
-        if backup_q and backup_q.lower() != clean_title.lower():
+        if search_q:
+            stages.append(("jiosaavn_fallback", "jiosaavn", search_q, 9.0))
             stages.append(
                 (
-                    "query_backup_stream",
+                    "soundcloud_full",
+                    "ytdlp",
                     [
                         "--match-filter", "duration > 60",
                         "--max-downloads", "1",
                         "-f", "bestaudio[url!*=preview]/bestaudio/best",
-                        f"scsearch5:{backup_q}"
+                        f"scsearch5:{search_q}"
                     ],
                     12.0
                 )
             )
-
-        fallback_q = clean_title or backup_q
-        if fallback_q:
             stages.append(
                 (
-                    "short_clip_stream",
+                    "soundcloud_any",
+                    "ytdlp",
                     [
                         "--max-downloads", "1",
                         "-f", "bestaudio/best",
-                        f"scsearch3:{fallback_q}"
+                        f"scsearch3:{search_q}"
                     ],
                     10.0
                 )
@@ -588,9 +810,18 @@ def yt_stream():
         all_errors = []
 
         try:
-            for stage_name, yt_args, max_wait in stages:
+            for stage_name, mode, arg_data, max_wait in stages:
                 LAST_LOG["source_used"] = stage_name
-                q, err_lines, cleanup = launch_audio_pipeline(yt_args)
+
+                if mode == "jiosaavn":
+                    saavn_url = search_jiosaavn_track(arg_data)
+                    if not saavn_url:
+                        all_errors.append(f"[{stage_name}] no match for '{arg_data}'")
+                        continue
+                    q, err_lines, cleanup = launch_direct_url_pipeline(saavn_url)
+                else:
+                    q, err_lines, cleanup = launch_audio_pipeline(arg_data)
+
                 stage_start = time.time()
                 started = False
 
