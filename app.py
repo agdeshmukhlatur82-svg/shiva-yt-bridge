@@ -149,7 +149,6 @@ def _transliterate_word(word):
                 out.append(matras[nxt])
                 i += 2
                 continue
-            # शब्दाच्या शेवटच्या व्यंजनानंतरचा 'अ' (schwa) वगळा (उदा. मन -> man, उधाण -> udhan)
             is_last_consonant = (i == n - 1) or (i == n - 2 and chars[i + 1] in nasals)
             if not is_last_consonant and nxt and (nxt in consonants or nxt in vowels or nxt in nasals):
                 out.append("a")
@@ -360,7 +359,7 @@ def _query_saavn_api(search_term):
             api_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         )
-        with urllib.request.urlopen(req, timeout=7) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             return data.get("results") or []
     except Exception as e:
@@ -411,6 +410,55 @@ def search_jiosaavn_track(query):
     return "", ""
 
 
+def search_jiosaavn_playlist_songs(query, max_songs=10):
+    if not query or len(query.strip()) < 2:
+        return []
+    try:
+        s_url = (
+            "https://www.jiosaavn.com/api.php?__call=search.getPlaylistResults"
+            "&_format=json&_marker=0&ctx=web6dot0&api_version=4&n=3&p=1&q="
+            + urllib.parse.quote(query.strip())
+        )
+        req = urllib.request.Request(
+            s_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        )
+        list_id = ""
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            res = data.get("results") or []
+            if res:
+                list_id = res[0].get("id", "")
+        if not list_id:
+            return []
+
+        d_url = (
+            "https://www.jiosaavn.com/api.php?__call=playlist.getDetails"
+            "&_format=json&_marker=0&ctx=web6dot0&api_version=4&listid="
+            + urllib.parse.quote(list_id)
+        )
+        req2 = urllib.request.Request(
+            d_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        )
+        out = []
+        with urllib.request.urlopen(req2, timeout=6) as resp2:
+            pdata = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+            for item in (pdata.get("list") or []):
+                if len(out) >= max_songs:
+                    break
+                enc = (item.get("more_info") or {}).get("encrypted_media_url", "") or item.get("encrypted_media_url", "")
+                if enc:
+                    dec = decrypt_saavn_url(enc)
+                    if dec:
+                        t = html.unescape(item.get("title") or item.get("song") or "Music").strip()
+                        out.append({"title": t, "url": dec})
+        return out
+    except Exception as e:
+        print("JioSaavn playlist fallback error:", e)
+        return []
+
+
 def search_soundcloud_best(query):
     if not query or len(query.strip()) < 2:
         return "", ""
@@ -424,7 +472,7 @@ def search_soundcloud_best(query):
         f"scsearch6:{search_term}"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         if res.returncode != 0 or not res.stdout.strip():
             return "", ""
         data = json.loads(res.stdout)
@@ -537,11 +585,43 @@ def _parse_ts_to_sec(ts_str):
     return 0
 
 
+def _parse_timestamps_from_text(desc_text):
+    chapters = []
+    seen = set()
+    for line in desc_text.splitlines():
+        ln = line.strip()
+        if not ln:
+            continue
+        m1 = re.match(
+            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
+            ln
+        )
+        m2 = re.match(
+            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*$',
+            ln
+        )
+        cand = ""
+        start_s = 0
+        if m1 and len(m1.group(2).strip()) >= 3:
+            start_s = _parse_ts_to_sec(m1.group(1))
+            cand = m1.group(2).strip()
+        elif m2 and len(m2.group(1).strip()) >= 3:
+            cand = m2.group(1).strip()
+            start_s = _parse_ts_to_sec(m2.group(2))
+
+        if cand:
+            cand = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', cand).strip()
+            if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end") and cand not in seen:
+                seen.add(cand)
+                chapters.append({"title": cand, "start": start_s})
+    return chapters
+
+
 def extract_chapters_from_html(page_html):
     chapters = []
     seen = set()
 
-    # १. YouTube च्या macroMarkersListItemRenderer किंवा chapterRenderer मधून गाणी व वेळ काढा
+    # १. macroMarkersListItemRenderer किंवा chapterRenderer मधून गाणी काढा
     for pat in (
         r'"macroMarkersListItemRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)',
         r'"chapterRenderer"\s*:\s*\{[^{}]*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)'
@@ -557,41 +637,22 @@ def extract_chapters_from_html(page_html):
                 seen.add(clean_t)
                 chapters.append({"title": clean_t, "start": int(ms_str) // 1000})
 
-    # २. व्हिडिओच्या Description मधील Timestamps (00:00 गाण्याचे नाव) मधून यादी काढा
+    # २. shortDescription आणि attributedDescription दोन्ही तपासा
     if len(chapters) < 2:
-        desc_match = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"', page_html)
-        if desc_match:
-            try:
-                desc_text = json.loads(f'"{desc_match.group(1)}"')
-            except Exception:
-                desc_text = desc_match.group(1).replace("\\n", "\n")
-
-            for line in desc_text.splitlines():
-                ln = line.strip()
-                if not ln:
-                    continue
-                m1 = re.match(
-                    r'^(?:\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
-                    ln
-                )
-                m2 = re.match(
-                    r'^(?:\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*$',
-                    ln
-                )
-                cand = ""
-                start_s = 0
-                if m1 and len(m1.group(2).strip()) >= 3:
-                    start_s = _parse_ts_to_sec(m1.group(1))
-                    cand = m1.group(2).strip()
-                elif m2 and len(m2.group(1).strip()) >= 3:
-                    cand = m2.group(1).strip()
-                    start_s = _parse_ts_to_sec(m2.group(2))
-
-                if cand:
-                    cand = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', cand).strip()
-                    if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end") and cand not in seen:
-                        seen.add(cand)
-                        chapters.append({"title": cand, "start": start_s})
+        for d_pat in (
+            r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"',
+            r'"attributedDescription"\s*:\s*\{\s*"content"\s*:\s*"((?:\\.|[^"\\])*)"'
+        ):
+            for d_raw in re.findall(d_pat, page_html):
+                try:
+                    desc_text = json.loads(f'"{d_raw}"')
+                except Exception:
+                    desc_text = d_raw.replace("\\n", "\n")
+                parsed = _parse_timestamps_from_text(desc_text)
+                if len(parsed) > len(chapters):
+                    chapters = parsed
+            if len(chapters) >= 2:
+                break
 
     for i in range(len(chapters)):
         if i + 1 < len(chapters) and chapters[i + 1].get("start", 0) > chapters[i].get("start", 0):
@@ -630,7 +691,7 @@ def fetch_video_meta(vid):
             except Exception:
                 pass
 
-    # २. Consent कुकीसह थेट Watch पेजवरून JSON शीर्षक आणि Chapters/Description गाणी काढा
+    # २. Consent कुकीसह Watch पेजवरून शीर्षक आणि Chapters/Description काढा
     if not title or len(chapters) < 2:
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
@@ -678,7 +739,7 @@ def fetch_video_meta(vid):
         except Exception as e:
             print("Watch HTML fallback warning:", e)
 
-    # ३. तरीही शीर्षक किंवा चॅप्टर्स न मिळाल्यास yt-dlp metadata मधून काढा
+    # ३. yt-dlp (PO-Token क्लायंटसह) metadata व description/chapters मधून काढा
     if not title or len(chapters) < 2:
         try:
             cmd = [
@@ -687,27 +748,36 @@ def fetch_video_meta(vid):
                 "--no-playlist",
                 "--no-warnings",
                 "--skip-download",
+                "--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr",
                 "--dump-single-json",
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=9)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             if res.returncode == 0 and res.stdout.strip():
                 info = json.loads(res.stdout)
                 cand = (info.get("title") or "").strip()
                 if not is_invalid_yt_title(cand):
                     title = cand
                     author = (info.get("uploader") or info.get("channel") or author).strip()
-                if len(chapters) < 2 and info.get("chapters"):
+                if len(chapters) < 2:
                     ch_list = []
-                    for ch in info["chapters"]:
-                        ch_t = (ch.get("title") or "").strip()
-                        if ch_t:
-                            ch_list.append({
-                                "title": ch_t,
-                                "start": int(ch.get("start_time") or 0),
-                                "end": int(ch.get("end_time") or (int(ch.get("start_time") or 0) + 420))
-                            })
+                    if info.get("chapters"):
+                        for ch in info["chapters"]:
+                            ch_t = (ch.get("title") or "").strip()
+                            if ch_t:
+                                ch_list.append({
+                                    "title": ch_t,
+                                    "start": int(ch.get("start_time") or 0),
+                                    "end": int(ch.get("end_time") or (int(ch.get("start_time") or 0) + 420))
+                                })
+                    elif info.get("description"):
+                        ch_list = _parse_timestamps_from_text(info["description"])
+                        for i in range(len(ch_list)):
+                            if i + 1 < len(ch_list):
+                                ch_list[i]["end"] = ch_list[i + 1]["start"]
+                            else:
+                                ch_list[i]["end"] = ch_list[i]["start"] + 420
                     if len(ch_list) > len(chapters):
                         chapters = ch_list
         except Exception as e:
@@ -730,7 +800,7 @@ def clean_search_title(title):
 
     noise_pattern = re.compile(
         r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from|"
-        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection)\b",
+        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection|all)\b",
         flags=re.I
     )
     generic_seg_pattern = re.compile(
@@ -741,7 +811,6 @@ def clean_search_title(title):
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
-    # १. आधी स्वच्छ इंग्रजी भाग निवडा
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -758,7 +827,6 @@ def clean_search_title(title):
         if len(words) >= 2:
             return " ".join(words[:6])
 
-    # २. इंग्रजी नसल्यास मराठी/हिंदी गाण्याचे नाव घ्या
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -1003,9 +1071,9 @@ def launch_audio_pipeline(yt_args, ff_seek_args=None):
         "--no-progress",
         "--no-playlist",
         "--no-warnings",
-        "--socket-timeout", "12",
-        "--retries", "3",
-        "--fragment-retries", "3",
+        "--socket-timeout", "10",
+        "--retries", "2",
+        "--fragment-retries", "2",
         "-o", "-",
         *yt_args
     ]
@@ -1192,22 +1260,18 @@ def yt_stream():
         "error": ""
     })
 
-    def generate():
-        if VALID_SILENT_MP3:
-            yield VALID_SILENT_MP3 * 2
+    out_q = queue.Queue(maxsize=64)
+    abort_ev = threading.Event()
 
-        stages = []
-        search_q = clean_title or clean_search_title(orig_query)
-
-        if search_q:
-            stages.append(("jiosaavn_exact", "jiosaavn", search_q, None, 9.0))
-            stages.append(("soundcloud_exact", "soundcloud", search_q, None, 12.0))
+    def resolver_worker():
+        global_start = time.time()
+        all_errors = []
 
         yt_seek = None
         if is_chapter and ch_end > ch_start:
             yt_seek = ["-ss", str(ch_start), "-t", str(max(ch_end - ch_start, 30))]
 
-        stages.append(
+        stages = [
             (
                 "youtube_direct",
                 "ytdlp",
@@ -1218,16 +1282,22 @@ def yt_stream():
                     video_url
                 ],
                 yt_seek,
-                10.0
+                6.5
             )
-        )
+        ]
 
-        global_start = time.time()
-        all_errors = []
+        search_q = clean_title or clean_search_title(orig_query)
+        if search_q:
+            stages.append(("jiosaavn_exact", "jiosaavn", search_q, None, 8.0))
+            stages.append(("jiosaavn_playlist", "jiosaavn_pl", search_q, None, 8.0))
+            stages.append(("soundcloud_exact", "soundcloud", search_q, None, 10.0))
 
         try:
             for stage_name, mode, arg_data, ff_seek, max_wait in stages:
+                if abort_ev.is_set():
+                    return
                 LAST_LOG["source_used"] = stage_name
+                LAST_LOG["wait_seconds"] = round(time.time() - global_start, 1)
 
                 if mode == "jiosaavn":
                     saavn_url, matched_name = search_jiosaavn_track(arg_data)
@@ -1236,6 +1306,13 @@ def yt_stream():
                         continue
                     LAST_LOG["matched_title"] = matched_name
                     q, err_lines, cleanup = launch_direct_url_pipeline(saavn_url)
+                elif mode == "jiosaavn_pl":
+                    pl_tracks = search_jiosaavn_playlist_songs(arg_data, max_songs=1)
+                    if not pl_tracks:
+                        all_errors.append(f"[{stage_name}] no playlist for '{arg_data}'")
+                        continue
+                    LAST_LOG["matched_title"] = pl_tracks[0]["title"]
+                    q, err_lines, cleanup = launch_direct_url_pipeline(pl_tracks[0]["url"])
                 elif mode == "soundcloud":
                     sc_url, matched_name = search_soundcloud_best(arg_data)
                     if not sc_url:
@@ -1251,13 +1328,13 @@ def yt_stream():
                 started = False
 
                 try:
-                    while not started:
+                    while not started and not abort_ev.is_set():
                         LAST_LOG["wait_seconds"] = round(time.time() - global_start, 1)
                         if time.time() - stage_start > max_wait:
                             all_errors.append(f"[{stage_name}] timeout")
                             break
                         try:
-                            item = q.get(timeout=0.45)
+                            item = q.get(timeout=0.35)
                             if item is None:
                                 all_errors.append(f"[{stage_name}] " + " | ".join(err_lines))
                                 break
@@ -1265,13 +1342,12 @@ def yt_stream():
                             LAST_LOG["real_audio_started"] = True
                             LAST_LOG["status"] = "streaming_audio"
                             LAST_LOG["real_bytes_sent"] += len(item)
-                            yield item
+                            out_q.put(item)
                         except queue.Empty:
-                            if VALID_SILENT_MP3:
-                                yield VALID_SILENT_MP3
+                            continue
 
                     if started:
-                        while True:
+                        while not abort_ev.is_set():
                             try:
                                 item = q.get(timeout=30)
                             except queue.Empty:
@@ -1281,7 +1357,7 @@ def yt_stream():
                                 LAST_LOG["status"] = "finished"
                                 break
                             LAST_LOG["real_bytes_sent"] += len(item)
-                            yield item
+                            out_q.put(item)
                         return
                 finally:
                     cleanup()
@@ -1291,6 +1367,27 @@ def yt_stream():
         except Exception as e:
             LAST_LOG["status"] = "server_exception"
             LAST_LOG["error"] = f"{e} | {traceback.format_exc()[-250:]}"
+        finally:
+            out_q.put(None)
+
+    threading.Thread(target=resolver_worker, daemon=True).start()
+
+    def generate():
+        try:
+            if VALID_SILENT_MP3:
+                yield VALID_SILENT_MP3 * 2
+
+            while True:
+                try:
+                    chunk = out_q.get(timeout=0.45)
+                    if chunk is None:
+                        break
+                    yield chunk
+                except queue.Empty:
+                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3:
+                        yield VALID_SILENT_MP3
+        finally:
+            abort_ev.set()
 
     headers = {
         "Cache-Control": "no-cache",
