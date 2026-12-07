@@ -36,6 +36,7 @@ def get_ytdlp_cmd():
 LAST_LOG = {
     "vid": "",
     "song_title": "",
+    "clean_query": "",
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -77,7 +78,6 @@ def clean_tts_text(raw_text):
     t = raw_text.replace("\r\n", "\n").replace("\r", "\n")
     t = re.sub(r"[*#`_~]+", " ", t)
 
-    # प्रत्येक नवीन ओळीच्या शेवटी विरामचिन्ह नसल्यास पूर्णविराम जोडा जेणेकरून नैसर्गिक पॉज मिळेल
     lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
     processed_lines = []
     for ln in lines:
@@ -92,14 +92,12 @@ def clean_tts_text(raw_text):
 
 
 def split_into_natural_sentences(text):
-    # पूर्णविराम (। / .), प्रश्नचिन्ह (?) आणि उद्गारवाचक चिन्हावर (!) वाक्ये वेगळी करा
     raw_parts = re.split(r'(?<=[।?!])\s*|(?<=\.)\s+', text)
     sentences = []
     for part in raw_parts:
         part = part.strip()
         if not part:
             continue
-        # खूप लांब वाक्य असल्यास स्वल्पविराम (,) किंवा अर्धविरामावर (;) विभागून नैसर्गिक श्वास घ्या
         if len(part) > 250:
             sub_parts = re.split(r'(?<=[,;—])\s*', part)
             buf = ""
@@ -120,7 +118,7 @@ def split_into_natural_sentences(text):
     return sentences if sentences else [text]
 
 
-def synthesize_edge_tts(text, voice="mr-IN-ManoharNeural", rate="-4%"):
+def synthesize_edge_tts(text, voice="mr-IN-ManoharNeural", rate="+6%"):
     async def _run():
         communicate = edge_tts.Communicate(text, voice, rate=rate)
         audio_chunks = bytearray()
@@ -172,16 +170,28 @@ def fetch_video_meta(vid):
 def clean_search_title(title):
     if not title:
         return ""
-    t = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", title)
-    t = re.sub(
-        r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from)\b",
-        " ",
-        t,
+
+    noise_pattern = re.compile(
+        r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from|"
+        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits)\b",
         flags=re.I
     )
-    words = re.sub(r"\s+", " ", t).strip().split()
-    short_q = " ".join(words[:8])
-    return short_q if short_q else title[:60]
+
+    # शीर्षकाचे भाग (|) वेगळे करून पहिले स्वच्छ इंग्रजी गाण्याचे नाव काढा
+    segments = re.split(r"[\|\-\–\—\[\]\(\)]", title)
+    for seg in segments:
+        ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
+        ascii_seg = noise_pattern.sub(" ", ascii_seg)
+        words = re.sub(r"\s+", " ", ascii_seg).strip().split()
+        if len(words) >= 2:
+            return " ".join(words[:7])
+
+    # पूर्ण शीर्षकातून फक्त इंग्रजी (ASCII) शब्द काढा
+    ascii_all = re.sub(r"[^\x20-\x7E]", " ", title)
+    ascii_all = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", ascii_all)
+    ascii_all = noise_pattern.sub(" ", ascii_all)
+    words = re.sub(r"\s+", " ", ascii_all).strip().split()
+    return " ".join(words[:6])
 
 
 @app.route("/")
@@ -260,6 +270,7 @@ def tts_play():
         }
     )
 
+
 @app.route("/tts", methods=["GET", "POST"])
 def tts_endpoint():
     if edge_tts is None:
@@ -269,9 +280,11 @@ def tts_endpoint():
         data = request.get_json(silent=True) or {}
         raw_text = data.get("text") or request.form.get("text", "")
         voice = data.get("voice") or request.form.get("voice") or "mr-IN-ManoharNeural"
+        rate = data.get("rate") or request.form.get("rate") or "+6%"
     else:
         raw_text = request.args.get("text", "")
         voice = request.args.get("voice", "mr-IN-ManoharNeural")
+        rate = request.args.get("rate", "+6%")
 
     clean_text = clean_tts_text(raw_text)
     if not clean_text:
@@ -285,7 +298,7 @@ def tts_endpoint():
                 mp3_bytes = synthesize_edge_tts(
                     sent,
                     voice=voice.strip() or "mr-IN-ManoharNeural",
-                    rate="-4%"
+                    rate=rate.strip() or "+6%"
                 )
                 if mp3_bytes:
                     for i in range(0, len(mp3_bytes), 2048):
@@ -368,8 +381,8 @@ def launch_audio_pipeline(yt_args):
         "--no-playlist",
         "--no-warnings",
         "--socket-timeout", "15",
-        "--retries", "5",
-        "--fragment-retries", "5",
+        "--retries", "4",
+        "--fragment-retries", "4",
         "-o", "-",
         *yt_args
     ]
@@ -461,6 +474,7 @@ def yt_stream():
     LAST_LOG.update({
         "vid": vid,
         "song_title": raw_title,
+        "clean_query": clean_title,
         "status": "connecting",
         "source_used": "",
         "real_audio_started": False,
@@ -475,14 +489,14 @@ def yt_stream():
 
         stages = [
             (
-                "youtube_fast",
+                "youtube_pot",
                 [
-                    "--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr;fetch_pot=never",
+                    "--extractor-args", "youtube:player_client=web_embedded,tv_simply,mweb",
                     *get_proxy_args(),
                     "-f", "bestaudio/best",
                     video_url
                 ],
-                4.5
+                12.0
             )
         ]
 
@@ -496,7 +510,7 @@ def yt_stream():
                         "-f", "bestaudio[url!*=preview]/bestaudio/best",
                         f"scsearch5:{clean_title}"
                     ],
-                    18.0
+                    15.0
                 )
             )
 
@@ -511,7 +525,7 @@ def yt_stream():
                         "-f", "bestaudio[url!*=preview]/bestaudio/best",
                         f"scsearch5:{backup_q}"
                     ],
-                    15.0
+                    12.0
                 )
             )
 
@@ -523,9 +537,9 @@ def yt_stream():
                     [
                         "--max-downloads", "1",
                         "-f", "bestaudio/best",
-                        f"scsearch2:{fallback_q}"
+                        f"scsearch3:{fallback_q}"
                     ],
-                    12.0
+                    10.0
                 )
             )
 
