@@ -14,6 +14,7 @@ import shutil
 import traceback
 import urllib.request
 import urllib.parse
+import xml.etree.ElementTree as ET
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 try:
@@ -43,6 +44,7 @@ LAST_LOG = {
     "matched_title": "",
     "chapters_found": 0,
     "playlist_items_found": 0,
+    "playlist_source": "",
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -188,7 +190,7 @@ def phonetic_norm(word):
     return w
 
 
-# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि काटेकोर जुळणी शोध ---
+# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि अचूक जुळणी शोध ---
 _DES_IP = [
     58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4,
     62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8,
@@ -320,7 +322,7 @@ def _single_lang_score(q_text, t_low, e_low):
         return 0
 
     ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.3) / len(q_phon)
-    if ratio < 0.65:
+    if ratio < 0.55:
         return 0
 
     if len(q_phon) == 1 and len(t_phon) > 3:
@@ -409,7 +411,7 @@ def search_jiosaavn_track(query):
         if best_score >= 80:
             break
 
-    if best_score >= 65 and best_url:
+    if best_score >= 55 and best_url:
         return best_url, best_title
     return "", ""
 
@@ -454,7 +456,7 @@ def search_soundcloud_best(query):
                 best_url = cand_url
                 best_title = cand_title
 
-        if best_score >= 65 and best_url:
+        if best_score >= 55 and best_url:
             return best_url, best_title
     except Exception as e:
         print("SoundCloud search error:", e)
@@ -699,7 +701,7 @@ def fetch_video_meta(vid, need_chapters=False):
                 "--no-playlist",
                 "--no-warnings",
                 "--skip-download",
-                "--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr",
+                "--extractor-args", "youtube:player_client=mweb,tv_simply,web_embedded,android_vr",
                 "--dump-single-json",
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
@@ -747,29 +749,114 @@ def fetch_video_meta(vid, need_chapters=False):
     return title, author, orig_query
 
 
+# --- YouTube प्लेलिस्ट मधील सर्व गाणी काढण्याचे ३ विश्वसनीय मार्ग ---
+def fetch_playlist_items_from_rss(plist_id, max_items=25):
+    items = []
+    try:
+        rss_url = f"https://www.youtube.com/feeds/videos.xml?playlist_id={urllib.parse.quote(plist_id)}"
+        req = urllib.request.Request(
+            rss_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            xml_bytes = resp.read()
+            root = ET.fromstring(xml_bytes)
+            atom_ns = "{http://www.w3.org/2005/Atom}"
+            yt_ns = "{http://www.youtube.com/xml/schemas/2015}"
+            seen = set()
+            for entry in root.findall(f"{atom_ns}entry"):
+                if len(items) >= max_items:
+                    break
+                vid_el = entry.find(f"{yt_ns}videoId")
+                title_el = entry.find(f"{atom_ns}title")
+                author_el = entry.find(f"{atom_ns}author/{atom_ns}name")
+                vid = (vid_el.text or "").strip() if vid_el is not None else ""
+                orig_t = html.unescape((title_el.text or "").strip()) if title_el is not None else ""
+                author = html.unescape((author_el.text or "").strip()) if author_el is not None else ""
+                if vid and len(vid) == 11 and vid not in seen and not is_invalid_yt_title(orig_t):
+                    seen.add(vid)
+                    disp_t = devanagari_to_roman(orig_t) or orig_t
+                    META_CACHE[vid] = {
+                        "title": orig_t,
+                        "author": author,
+                        "query": orig_t,
+                        "chapters": [],
+                        "checked_full": True
+                    }
+                    items.append({"id": vid, "title": disp_t})
+    except Exception as e:
+        print("Playlist RSS warning:", e)
+    return items
+
+
 def _walk_playlist_videos(node, out_list, seen_ids):
     if isinstance(node, dict):
-        pvr = node.get("playlistVideoRenderer")
-        if isinstance(pvr, dict):
-            vid = (pvr.get("videoId") or "").strip()
-            if vid and len(vid) == 11 and vid not in seen_ids:
-                title_obj = pvr.get("title") or {}
-                runs = title_obj.get("runs") or []
-                raw_t = "".join(r.get("text", "") for r in runs).strip()
-                if not raw_t:
-                    raw_t = (title_obj.get("simpleText") or "").strip()
-                raw_t = html.unescape(raw_t)
-                if raw_t and not is_invalid_yt_title(raw_t):
-                    seen_ids.add(vid)
-                    owner_runs = ((pvr.get("shortBylineText") or {}).get("runs")) or []
-                    author = "".join(r.get("text", "") for r in owner_runs).strip()
-                    out_list.append({"id": vid, "title": raw_t, "author": author})
-            return
+        for key in ("playlistVideoRenderer", "playlistPanelVideoRenderer"):
+            pvr = node.get(key)
+            if isinstance(pvr, dict):
+                vid = (pvr.get("videoId") or "").strip()
+                if vid and len(vid) == 11 and vid not in seen_ids:
+                    title_obj = pvr.get("title") or {}
+                    runs = title_obj.get("runs") or []
+                    raw_t = "".join(r.get("text", "") for r in runs).strip()
+                    if not raw_t:
+                        raw_t = (title_obj.get("simpleText") or "").strip()
+                    raw_t = html.unescape(raw_t)
+                    if raw_t and not is_invalid_yt_title(raw_t):
+                        seen_ids.add(vid)
+                        owner_runs = ((pvr.get("shortBylineText") or {}).get("runs")) or []
+                        author = "".join(r.get("text", "") for r in owner_runs).strip()
+                        out_list.append({"id": vid, "title": raw_t, "author": author})
+                return
         for val in node.values():
             _walk_playlist_videos(val, out_list, seen_ids)
     elif isinstance(node, list):
         for item in node:
             _walk_playlist_videos(item, out_list, seen_ids)
+
+
+def fetch_playlist_items_from_innertube(plist_id, max_items=25):
+    items = []
+    try:
+        api_url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "IN"
+                }
+            },
+            "browseId": f"VL{plist_id}"
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            raw_items = []
+            _walk_playlist_videos(yt_data, raw_items, set())
+            for it in raw_items[:max_items]:
+                vid = it["id"]
+                orig_t = it["title"]
+                disp_t = devanagari_to_roman(orig_t) or orig_t
+                META_CACHE[vid] = {
+                    "title": orig_t,
+                    "author": it.get("author", ""),
+                    "query": orig_t,
+                    "chapters": [],
+                    "checked_full": True
+                }
+                items.append({"id": vid, "title": disp_t})
+    except Exception as e:
+        print("Playlist Innertube warning:", e)
+    return items
 
 
 def fetch_playlist_items_from_html(plist_id, max_items=25):
@@ -844,7 +931,11 @@ def clean_search_title(title):
         if len(deva_words) >= 2:
             return " ".join(deva_words[:5])
 
-    return ""
+    # शेवटचा पर्याय: संपूर्ण शीर्षकातील पहिले ४ अर्थपूर्ण शब्द
+    fallback_clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", title)
+    fallback_clean = noise_pattern.sub(" ", fallback_clean)
+    fb_words = re.sub(r"\s+", " ", fallback_clean).strip().split()
+    return " ".join(fb_words[:4])
 
 
 @app.route("/")
@@ -1023,11 +1114,24 @@ def yt_search():
     if is_url and vid_from_url and not plist_from_url:
         return jsonify(build_single_video_items(vid_from_url))
 
-    # २. प्लेलिस्ट लिंक असल्यास आधी थेट YouTube Playlist HTML मधून सर्व गाणी काढा
+    # २. प्लेलिस्ट लिंक असल्यास ३ मार्गांनी सर्व गाणी काढा (RSS -> Innertube -> HTML)
     if is_url and plist_from_url:
+        rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
+        if rss_items:
+            LAST_LOG["playlist_items_found"] = len(rss_items)
+            LAST_LOG["playlist_source"] = "youtube_rss"
+            return jsonify(rss_items)
+
+        it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
+        if it_items:
+            LAST_LOG["playlist_items_found"] = len(it_items)
+            LAST_LOG["playlist_source"] = "youtube_innertube"
+            return jsonify(it_items)
+
         html_items = fetch_playlist_items_from_html(plist_from_url, max_items=25)
         if html_items:
             LAST_LOG["playlist_items_found"] = len(html_items)
+            LAST_LOG["playlist_source"] = "youtube_html"
             return jsonify(html_items)
 
     if is_url and plist_from_url:
@@ -1046,7 +1150,7 @@ def yt_search():
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
-        "--extractor-args", "youtube:player_client=web,tv_simply",
+        "--extractor-args", "youtube:player_client=mweb,web,tv_simply",
         *get_proxy_args(),
         "--playlist-end", str(max_items),
         target
@@ -1078,6 +1182,7 @@ def yt_search():
 
         if items:
             LAST_LOG["playlist_items_found"] = len(items)
+            LAST_LOG["playlist_source"] = "ytdlp_flat"
             return jsonify(items[:max_items])
 
         if is_url and vid_from_url:
@@ -1098,7 +1203,7 @@ def launch_audio_pipeline(yt_args):
         "--no-progress",
         "--no-playlist",
         "--no-warnings",
-        "--socket-timeout", "12",
+        "--socket-timeout", "10",
         "--retries", "2",
         "--fragment-retries", "2",
         "-o", "-",
@@ -1294,7 +1399,7 @@ def yt_stream():
         all_errors = []
 
         yt_args = [
-            "--extractor-args", "youtube:player_client=tv_simply,web_embedded,android_vr",
+            "--extractor-args", "youtube:player_client=mweb,web_embedded,tv_simply,android_vr",
             *get_proxy_args(),
             "-f", "bestaudio/best",
         ]
@@ -1303,13 +1408,13 @@ def yt_stream():
         yt_args.append(video_url)
 
         stages = [
-            ("youtube_direct", "ytdlp", yt_args, 12.0)
+            ("youtube_direct", "ytdlp", yt_args, 7.5)
         ]
 
         search_q = clean_title or clean_search_title(orig_query)
         if search_q:
-            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 8.0))
-            stages.append(("soundcloud_exact", "soundcloud", search_q, 10.0))
+            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 7.0))
+            stages.append(("soundcloud_exact", "soundcloud", search_q, 9.0))
 
         try:
             for stage_name, mode, arg_data, max_wait in stages:
