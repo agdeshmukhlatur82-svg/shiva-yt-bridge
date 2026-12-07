@@ -15,6 +15,7 @@ import traceback
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 try:
@@ -432,7 +433,7 @@ def search_soundcloud_best(query):
         f"scsearch5:{search_term}"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
         if res.returncode != 0 or not res.stdout.strip():
             return "", ""
         data = json.loads(res.stdout)
@@ -537,7 +538,7 @@ def cleanup_old_tts_jobs():
 
 
 def _parse_ts_to_sec(ts_str):
-    parts = [int(p) for p in ts_str.translate(_MARATHI_DIGITS).strip().split(":")]
+    parts = [int(p) for p in ts_str.translate(_MARATHI_DIGITS).replace(".", ":").strip().split(":")]
     if len(parts) == 3:
         return parts[0] * 3600 + parts[1] * 60 + parts[2]
     if len(parts) == 2:
@@ -547,7 +548,7 @@ def _parse_ts_to_sec(ts_str):
 
 def _clean_chapter_song_title(cand):
     cand = re.sub(r'^[\d०-९\.\)\-\–\—\:\|\•\*\s]+', '', cand).strip()
-    cand = re.sub(r'[\-\–\—\:\|\s]*\(?\s*\d{1,2}:\d{2}(?::\d{2})?\s*\)?\s*$', '', cand).strip()
+    cand = re.sub(r'[\-\–\—\:\|\s]*\(?\s*\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?\s*\)?\s*$', '', cand).strip()
     return cand
 
 
@@ -558,14 +559,12 @@ def _parse_timestamps_from_text(desc_text):
         ln = line.translate(_MARATHI_DIGITS).strip()
         if not ln:
             continue
-        # नमुना १: 00:00 गाण्याचे नाव किंवा 1. 00:00 - गाण्याचे नाव
         m1 = re.match(
-            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
+            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
             ln
         )
-        # नमुना २: 1. गाण्याचे नाव - 00:00 किंवा गाण्याचे नाव (00:00)
         m2 = re.match(
-            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*$',
+            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*$',
             ln
         )
         cand = ""
@@ -583,7 +582,6 @@ def _parse_timestamps_from_text(desc_text):
                 seen.add(cand)
                 chapters.append({"title": cand, "start": start_s})
 
-    # जर टाइमस्टॅम्प नसतील पण वर्णन क्रमांकित यादीत (1. गाणे, 2. गाणे...) असेल तर ती यादी उचला
     if len(chapters) < 2:
         numbered = []
         seen_num = set()
@@ -651,127 +649,158 @@ def _finalize_chapters(chapters):
     return chapters
 
 
-def fetch_innertube_player_info(vid):
-    clients = [
-        {
-            "clientName": "ANDROID",
-            "clientVersion": "19.29.37",
-            "androidSdkVersion": 34,
-            "hl": "en",
-            "gl": "IN"
-        },
-        {
-            "clientName": "IOS",
-            "clientVersion": "19.29.1",
-            "deviceModel": "iPhone16,2",
-            "hl": "en",
-            "gl": "IN"
-        }
-    ]
-    for c_ctx in clients:
-        try:
-            api_url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
-            body = json.dumps({
-                "context": {"client": c_ctx},
-                "videoId": vid
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                api_url,
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+def _task_watch_html(vid):
+    title, author, chapters = "", "", []
+    seen, desc_texts = set(), []
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
+        req = urllib.request.Request(
+            watch_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+
+            for var_pat in (
+                r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*\{',
+                r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{'
+            ):
+                m_json = re.search(var_pat, page_html)
+                if m_json:
+                    try:
+                        decoder = json.JSONDecoder()
+                        obj, _ = decoder.raw_decode(page_html, m_json.end() - 1)
+                        vd = obj.get("videoDetails") or {}
+                        if vd.get("videoId") == vid:
+                            t_cand = html.unescape(vd.get("title") or "").strip()
+                            if t_cand and not is_invalid_yt_title(t_cand):
+                                title = t_cand
+                            if vd.get("author"):
+                                author = html.unescape(vd["author"]).strip()
+                            if vd.get("shortDescription"):
+                                desc_texts.append(vd["shortDescription"])
+                        _walk_yt_initial_data(obj, chapters, seen, desc_texts)
+                    except Exception:
+                        pass
+
+            if not title:
+                for pat in (
+                    r'<meta\s+property="og:title"\s+content="([^"]+)"',
+                    r'<meta\s+name="title"\s+content="([^"]+)"',
+                    r"<title>(.*?)\s*-\s*YouTube</title>"
+                ):
+                    m = re.search(pat, page_html, flags=re.I | re.S)
+                    if m:
+                        cand = html.unescape(m.group(1)).strip()
+                        if not is_invalid_yt_title(cand):
+                            title = cand
+                            break
+
+            if len(chapters) < 2:
+                for d_txt in desc_texts:
+                    parsed = _parse_timestamps_from_text(d_txt)
+                    if len(parsed) > len(chapters):
+                        chapters = parsed
+                    if len(chapters) >= 2:
+                        break
+    except Exception as e:
+        print("Watch HTML task warning:", e)
+    return title, author, _finalize_chapters(chapters)
+
+
+def _task_innertube_player(vid):
+    try:
+        api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "ANDROID",
+                    "clientVersion": "19.29.37",
+                    "androidSdkVersion": 34,
+                    "hl": "en",
+                    "gl": "IN"
                 }
-            )
-            with urllib.request.urlopen(req, timeout=7) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                vd = data.get("videoDetails") or {}
-                t = html.unescape(vd.get("title") or "").strip()
-                auth = html.unescape(vd.get("author") or "").strip()
-                desc = vd.get("shortDescription") or ""
-                if t and not is_invalid_yt_title(t):
-                    return t, auth, desc
-        except Exception as e:
-            print(f"Innertube player ({c_ctx['clientName']}) warning:", e)
-    return "", "", ""
+            },
+            "videoId": vid
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            vd = data.get("videoDetails") or {}
+            t = html.unescape(vd.get("title") or "").strip()
+            auth = html.unescape(vd.get("author") or "").strip()
+            desc = vd.get("shortDescription") or ""
+            ch = _finalize_chapters(_parse_timestamps_from_text(desc)) if desc else []
+            return (t if not is_invalid_yt_title(t) else ""), auth, ch
+    except Exception as e:
+        print("Innertube player task warning:", e)
+        return "", "", []
 
 
-def fetch_innertube_next_chapters(vid):
-    chapters = []
-    seen = set()
-    desc_texts = []
-    for c_name, c_ver in (("ANDROID", "19.29.37"), ("WEB", "2.20241126.01.00")):
-        try:
-            api_url = "https://youtubei.googleapis.com/youtubei/v1/next?prettyPrint=false"
-            body = json.dumps({
-                "context": {
-                    "client": {
-                        "clientName": c_name,
-                        "clientVersion": c_ver,
-                        "hl": "en",
-                        "gl": "IN"
-                    }
-                },
-                "videoId": vid
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                api_url,
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+def _task_innertube_next(vid):
+    chapters, seen, desc_texts = [], set(), []
+    try:
+        api_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "IN"
                 }
-            )
-            with urllib.request.urlopen(req, timeout=7) as resp:
-                yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
-                if len(chapters) < 2:
-                    for d_txt in desc_texts:
-                        parsed = _parse_timestamps_from_text(d_txt)
-                        if len(parsed) > len(chapters):
-                            chapters = parsed
-                if len(chapters) >= 2:
-                    break
-        except Exception as e:
-            print(f"Innertube next ({c_name}) warning:", e)
-    return _finalize_chapters(chapters)
-
-
-def extract_chapters_from_html(page_html):
-    chapters = []
-    seen = set()
-    desc_texts = []
-
-    m_init = re.search(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{', page_html)
-    if m_init:
-        try:
-            decoder = json.JSONDecoder()
-            yt_data, _ = decoder.raw_decode(page_html, m_init.end() - 1)
+            },
+            "videoId": vid
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
-        except Exception as e:
-            print("ytInitialData parse warning:", e)
+            if len(chapters) < 2:
+                for d_txt in desc_texts:
+                    parsed = _parse_timestamps_from_text(d_txt)
+                    if len(parsed) > len(chapters):
+                        chapters = parsed
+                    if len(chapters) >= 2:
+                        break
+    except Exception as e:
+        print("Innertube next task warning:", e)
+    return "", "", _finalize_chapters(chapters)
 
-    for d_pat in (
-        r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"',
-        r'"attributedDescription(?:BodyText)?"\s*:\s*\{[^{}]{0,400}"content"\s*:\s*"((?:\\.|[^"\\])*)"'
+
+def _task_oembed(vid):
+    for meta_api in (
+        f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json",
+        f"https://noembed.com/embed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}"
     ):
-        for d_raw in re.findall(d_pat, page_html):
-            try:
-                txt = json.loads(f'"{d_raw}"')
-            except Exception:
-                txt = d_raw.replace("\\n", "\n")
-            if txt and txt not in desc_texts:
-                desc_texts.append(txt)
-
-    if len(chapters) < 2:
-        for d_txt in desc_texts:
-            parsed = _parse_timestamps_from_text(d_txt)
-            if len(parsed) > len(chapters):
-                chapters = parsed
-            if len(chapters) >= 2:
-                break
-
-    return _finalize_chapters(chapters)
+        try:
+            req = urllib.request.Request(meta_api, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                cand = html.unescape(data.get("title", "")).strip()
+                if not is_invalid_yt_title(cand):
+                    return cand, html.unescape(data.get("author_name", "")).strip(), []
+        except Exception:
+            pass
+    return "", "", []
 
 
 def fetch_video_meta(vid, need_chapters=False):
@@ -780,100 +809,47 @@ def fetch_video_meta(vid, need_chapters=False):
     author = cached.get("author", "")
     orig_query = cached.get("query", "")
     chapters = cached.get("chapters", [])
+    checked_full = cached.get("checked_full", False)
 
     if is_invalid_yt_title(title):
         title = ""
 
-    # १. सर्वात जलद आणि विश्वसनीय: Innertube Mobile Player API (शीर्षक + संपूर्ण Description)
-    if not title or (need_chapters and len(chapters) < 2):
-        it_t, it_auth, it_desc = fetch_innertube_player_info(vid)
-        if it_t and not is_invalid_yt_title(it_t):
-            title = it_t
-            if it_auth:
-                author = it_auth
-        if it_desc and len(chapters) < 2:
-            parsed = _finalize_chapters(_parse_timestamps_from_text(it_desc))
-            if len(parsed) > len(chapters):
-                chapters = parsed
+    if title and (not need_chapters or checked_full or len(chapters) >= 2):
+        return title, author, orig_query
 
-    # २. Innertube /next API द्वारे अधिकृत Chapters (macroMarkers) तपासा
-    if need_chapters and len(chapters) < 2:
-        it_ch = fetch_innertube_next_chapters(vid)
-        if len(it_ch) > len(chapters):
-            chapters = it_ch
+    # सर्व स्रोत एकाच वेळी (Parallel) कमाल ६ सेकंदांत तपासा जेणेकरून ESP32 टाइमआऊट होणार नाही
+    tasks = [_task_watch_html, _task_innertube_player, _task_oembed]
+    if need_chapters:
+        tasks.append(_task_innertube_next)
 
-    # ३. Watch HTML पेज बॅकअप
-    if not title or (need_chapters and len(chapters) < 2):
-        try:
-            watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
-            req = urllib.request.Request(
-                watch_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                page_html = resp.read().decode("utf-8", errors="ignore")
-                if not title:
-                    vd_match = re.search(
-                        r'"videoDetails"\s*:\s*\{[^{}]*?"videoId"\s*:\s*"' + re.escape(vid) + r'"[^{}]*?"title"\s*:\s*"((?:\\.|[^"\\])*)"',
-                        page_html
-                    )
-                    if vd_match:
-                        try:
-                            cand = json.loads(f'"{vd_match.group(1)}"')
-                        except Exception:
-                            cand = vd_match.group(1)
-                        cand = html.unescape(cand).strip()
-                        if not is_invalid_yt_title(cand):
-                            title = cand
-
-                if not title:
-                    for pat in (
-                        r'<meta\s+property="og:title"\s+content="([^"]+)"',
-                        r'<meta\s+name="title"\s+content="([^"]+)"',
-                        r"<title>(.*?)\s*-\s*YouTube</title>"
-                    ):
-                        m = re.search(pat, page_html, flags=re.I | re.S)
-                        if m:
-                            cand = html.unescape(m.group(1)).strip()
-                            if not is_invalid_yt_title(cand):
-                                title = cand
-                                break
-
-                if len(chapters) < 2:
-                    found_ch = extract_chapters_from_html(page_html)
-                    if len(found_ch) > len(chapters):
-                        chapters = found_ch
-        except Exception as e:
-            print("Watch HTML fallback warning:", e)
-
-    # ४. oEmbed आणि yt-dlp बॅकअप
-    if not title:
-        for meta_api in (
-            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json",
-            f"https://noembed.com/embed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}"
-        ):
+    executor = ThreadPoolExecutor(max_workers=len(tasks))
+    futures = [executor.submit(fn, vid) for fn in tasks]
+    try:
+        for fut in as_completed(futures, timeout=6.0):
             try:
-                req = urllib.request.Request(meta_api, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                    cand = html.unescape(data.get("title", "")).strip()
-                    if not is_invalid_yt_title(cand):
-                        title = cand
-                        author = html.unescape(data.get("author_name", "")).strip()
-                        break
+                t_res, a_res, ch_res = fut.result()
+                if t_res and not title:
+                    title = t_res
+                if a_res and not author:
+                    author = a_res
+                if len(ch_res) > len(chapters):
+                    chapters = ch_res
+                if title and (not need_chapters or len(chapters) >= 2):
+                    break
             except Exception:
                 pass
+    except Exception:
+        pass
+    finally:
+        executor.shutdown(wait=False)
 
     if title and not is_invalid_yt_title(title):
         META_CACHE[vid] = {
             "title": title,
             "author": author,
             "query": orig_query or title,
-            "chapters": chapters
+            "chapters": chapters,
+            "checked_full": need_chapters or checked_full or (len(chapters) >= 2)
         }
 
     return title, author, orig_query
@@ -888,7 +864,7 @@ def fetch_playlist_items_from_rss(plist_id, max_items=25):
             rss_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             xml_bytes = resp.read()
             root = ET.fromstring(xml_bytes)
             atom_ns = "{http://www.w3.org/2005/Atom}"
@@ -910,7 +886,8 @@ def fetch_playlist_items_from_rss(plist_id, max_items=25):
                         "title": orig_t,
                         "author": author,
                         "query": orig_t,
-                        "chapters": []
+                        "chapters": [],
+                        "checked_full": True
                     }
                     items.append({"id": vid, "title": disp_t})
     except Exception as e:
@@ -941,7 +918,7 @@ def _walk_playlist_videos(node, out_list, seen_ids):
 def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     items = []
     try:
-        api_url = "https://youtubei.googleapis.com/youtubei/v1/browse?prettyPrint=false"
+        api_url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
         body = json.dumps({
             "context": {
                 "client": {
@@ -961,7 +938,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             raw_items = []
             _walk_playlist_videos(yt_data, raw_items, set())
@@ -973,7 +950,8 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
                     "title": orig_t,
                     "author": it.get("author", ""),
                     "query": orig_t,
-                    "chapters": []
+                    "chapters": [],
+                    "checked_full": True
                 }
                 items.append({"id": vid, "title": disp_t})
     except Exception as e:
@@ -1000,7 +978,6 @@ def clean_search_title(title):
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
-    # क्रमाने पहिल्या अर्थपूर्ण भागातील (Segment 1) गाण्याचे नाव घ्या (मराठी किंवा इंग्रजी)
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -1183,7 +1160,8 @@ def build_single_video_items(vid):
         "title": final_title,
         "author": author,
         "query": title,
-        "chapters": chapters
+        "chapters": chapters,
+        "checked_full": True
     }
     return [{"id": vid, "title": disp_title}]
 
@@ -1198,11 +1176,9 @@ def yt_search():
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
-    # १. सिंगल व्हिडिओ लिंक असल्यास (v= किंवा youtu.be/ आणि list= नसल्यास)
     if is_url and vid_from_url and not plist_from_url:
         return jsonify(build_single_video_items(vid_from_url))
 
-    # २. प्लेलिस्ट लिंक असल्यास सर्व गाणी काढा (RSS -> Innertube)
     if is_url and plist_from_url:
         rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
         if rss_items:
@@ -1239,7 +1215,7 @@ def yt_search():
     ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=14)
         items = []
 
         if res.returncode == 0 and res.stdout.strip():
