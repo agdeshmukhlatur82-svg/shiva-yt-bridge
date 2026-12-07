@@ -39,6 +39,7 @@ LAST_LOG = {
     "vid": "",
     "song_title": "",
     "clean_query": "",
+    "matched_title": "",
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -86,7 +87,32 @@ def extract_youtube_ids(url):
     return vid, plist
 
 
-# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि शोध ---
+def is_invalid_yt_title(title):
+    if not title:
+        return True
+    t = title.strip().lower()
+    if len(t) < 2:
+        return True
+    bad_phrases = [
+        "youtube",
+        "before you continue",
+        "sign in",
+        "consent",
+        "video unavailable",
+        "private video",
+        "members-only"
+    ]
+    if t in ("youtube", "- youtube"):
+        return True
+    for bp in bad_phrases:
+        if bp in t and len(t) < 45:
+            return True
+    if re.match(r"^youtube\s*\([a-z0-9_-]{11}\)$", t):
+        return True
+    return False
+
+
+# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि अचूक जुळणी शोध ---
 _DES_IP = [
     58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4,
     62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8,
@@ -187,13 +213,56 @@ def decrypt_saavn_url(enc_url):
         return ""
 
 
+_STOPWORDS = {
+    "song", "songs", "marathi", "hindi", "video", "audio", "official", "full",
+    "lyrical", "lyrics", "hd", "4k", "status", "from", "the", "a", "an", "of",
+    "and", "in", "on", "to", "by", "with", "new", "old", "hit", "hits", "superhit"
+}
+
+
+def extract_keywords(text):
+    clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", (text or "").lower())
+    return [w for w in clean.split() if len(w) > 1 and w not in _STOPWORDS]
+
+
+def score_track_match(query, cand_title, cand_extra=""):
+    q_words = extract_keywords(query)
+    if not q_words:
+        return 0
+
+    t_low = html.unescape(cand_title or "").lower()
+    e_low = html.unescape(cand_extra or "").lower()
+    t_words = set(extract_keywords(t_low))
+    all_words = t_words | set(extract_keywords(e_low))
+
+    title_hits = sum(1 for w in q_words if w in t_words)
+    any_hits = sum(1 for w in q_words if w in all_words)
+
+    if title_hits == 0 and any_hits < len(q_words):
+        return 0
+
+    ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.5) / len(q_words)
+    if ratio < 0.45:
+        return 0
+
+    score = int(ratio * 100)
+    if " ".join(q_words[:2]) in t_low:
+        score += 25
+
+    for bad in ("remix", "lofi", "lo-fi", "slowed", "reverb", "8d", "karaoke", "ringtone", "instrumental", "cover"):
+        if bad in t_low and bad not in query.lower():
+            score -= 30
+
+    return max(score, 0)
+
+
 def search_jiosaavn_track(query):
     if not query or len(query.strip()) < 2:
-        return ""
+        return "", ""
     try:
         api_url = (
             "https://www.jiosaavn.com/api.php?__call=search.getResults"
-            "&_format=json&_marker=0&ctx=web6dot0&api_version=4&n=5&p=1&q="
+            "&_format=json&_marker=0&ctx=web6dot0&api_version=4&n=8&p=1&q="
             + urllib.parse.quote(query.strip())
         )
         req = urllib.request.Request(
@@ -203,17 +272,79 @@ def search_jiosaavn_track(query):
         with urllib.request.urlopen(req, timeout=7) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             results = data.get("results") or []
+
+            best_score = 0
+            best_url = ""
+            best_title = ""
+
             for item in results:
                 enc = (item.get("more_info") or {}).get("encrypted_media_url", "")
                 if not enc:
                     enc = item.get("encrypted_media_url", "")
-                if enc:
+                if not enc:
+                    continue
+
+                cand_title = html.unescape(item.get("title") or item.get("song") or "")
+                cand_sub = html.unescape(item.get("subtitle") or (item.get("more_info") or {}).get("album", ""))
+                sc = score_track_match(query, cand_title, cand_sub)
+                if sc > best_score:
                     dec = decrypt_saavn_url(enc)
                     if dec:
-                        return dec
+                        best_score = sc
+                        best_url = dec
+                        best_title = cand_title
+
+            if best_score >= 45 and best_url:
+                return best_url, best_title
     except Exception as e:
         print("JioSaavn fallback error:", e)
-    return ""
+    return "", ""
+
+
+def search_soundcloud_best(query):
+    if not query or len(query.strip()) < 2:
+        return "", ""
+    cmd = [
+        *get_ytdlp_cmd(),
+        "--force-ipv4",
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        f"scsearch6:{query.strip()}"
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+        if res.returncode != 0 or not res.stdout.strip():
+            return "", ""
+        data = json.loads(res.stdout)
+        entries = data.get("entries") or []
+
+        best_score = 0
+        best_url = ""
+        best_title = ""
+
+        for entry in entries:
+            if not entry:
+                continue
+            cand_title = entry.get("title") or ""
+            cand_url = entry.get("url") or entry.get("webpage_url") or ""
+            dur = entry.get("duration") or 0
+            if not cand_url.startswith("http"):
+                continue
+
+            sc = score_track_match(query, cand_title)
+            if dur and dur > 60:
+                sc += 10
+            if sc > best_score:
+                best_score = sc
+                best_url = cand_url
+                best_title = cand_title
+
+        if best_score >= 45 and best_url:
+            return best_url, best_title
+    except Exception as e:
+        print("SoundCloud search error:", e)
+    return "", ""
 
 
 def clean_tts_text(raw_text):
@@ -292,6 +423,9 @@ def fetch_video_meta(vid):
     author = cached.get("author", "")
     orig_query = cached.get("query", "")
 
+    if is_invalid_yt_title(title):
+        title = ""
+
     # १. oEmbed द्वारे शीर्षक मिळवा
     if not title:
         try:
@@ -302,12 +436,14 @@ def fetch_video_meta(vid):
             req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                title = html.unescape(data.get("title", "")).strip()
-                author = html.unescape(data.get("author_name", "")).strip()
+                cand = html.unescape(data.get("title", "")).strip()
+                if not is_invalid_yt_title(cand):
+                    title = cand
+                    author = html.unescape(data.get("author_name", "")).strip()
         except Exception:
             pass
 
-    # २. जर Embedding बंद असल्यामुळे oEmbed फेल झाले, तर थेट Watch पेजच्या HTML मधून शीर्षक काढा
+    # २. Consent कुकीसह थेट Watch पेजवरून og:title / meta title काढा
     if not title:
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
@@ -315,41 +451,84 @@ def fetch_video_meta(vid):
                 watch_url,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept-Language": "en-US,en;q=0.9"
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
                 }
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
                 page_html = resp.read().decode("utf-8", errors="ignore")
-                m = re.search(r'<meta\s+name="title"\s+content="([^"]+)"', page_html, flags=re.I)
-                if not m:
-                    m = re.search(r"<title>(.*?)\s*-\s*YouTube</title>", page_html, flags=re.I | re.S)
-                if m:
-                    cand = html.unescape(m.group(1)).strip()
-                    if cand and cand.lower() != "youtube":
-                        title = cand
+                for pat in (
+                    r'<meta\s+property="og:title"\s+content="([^"]+)"',
+                    r'<meta\s+name="title"\s+content="([^"]+)"',
+                    r"<title>(.*?)\s*-\s*YouTube</title>"
+                ):
+                    m = re.search(pat, page_html, flags=re.I | re.S)
+                    if m:
+                        cand = html.unescape(m.group(1)).strip()
+                        if not is_invalid_yt_title(cand):
+                            title = cand
+                            break
         except Exception as e:
             print("Watch HTML title fallback warning:", e)
 
-    if title:
+    # ३. तरीही शीर्षक न मिळाल्यास yt-dlp metadata मधून काढा
+    if not title:
+        try:
+            cmd = [
+                *get_ytdlp_cmd(),
+                "--force-ipv4",
+                "--no-playlist",
+                "--no-warnings",
+                "--skip-download",
+                "--print", "%(title)s|||%(uploader)s",
+                *get_proxy_args(),
+                f"https://www.youtube.com/watch?v={vid}"
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            if res.returncode == 0 and res.stdout.strip():
+                parts = res.stdout.strip().split("|||")
+                cand = parts[0].strip()
+                if not is_invalid_yt_title(cand):
+                    title = cand
+                    if len(parts) > 1:
+                        author = parts[1].strip()
+        except Exception as e:
+            print("yt-dlp title fallback warning:", e)
+
+    if title and not is_invalid_yt_title(title):
         META_CACHE[vid] = {"title": title, "author": author, "query": orig_query or title}
 
     return title, author, orig_query
 
 
 def clean_search_title(title):
-    if not title:
-        return ""
-    if re.match(r"^YouTube\s*\([A-Za-z0-9_-]{11}\)$", title.strip(), flags=re.I):
+    if is_invalid_yt_title(title):
         return ""
 
     noise_pattern = re.compile(
         r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from|"
-        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits)\b",
+        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection)\b",
+        flags=re.I
+    )
+    generic_seg_pattern = re.compile(
+        r"(marathi\s*songs?|hindi\s*songs?|old\s*songs?|jukebox|nonstop|superhit|saregama|everest|t-series|rajshri|tips|"
+        r"चित्रपट\s*गीते|भावगीते|जुनी\s*गाणी|सदाबहार)",
         flags=re.I
     )
 
-    # आधी स्वच्छ इंग्रजी (ASCII) भाग शोधा
-    segments = re.split(r"[\|\-\–\—\[\]\(\)]", title)
+    segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
+
+    # आधी गैर-सामान्य (खऱ्या गाण्याचे नाव असलेला) इंग्रजी भाग निवडा
+    for seg in segments:
+        if generic_seg_pattern.search(seg):
+            continue
+        ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
+        ascii_seg = noise_pattern.sub(" ", ascii_seg)
+        words = re.sub(r"\s+", " ", ascii_seg).strip().split()
+        if len(words) >= 2:
+            return " ".join(words[:7])
+
+    # नंतर कोणताही स्वच्छ इंग्रजी भाग निवडा
     for seg in segments:
         ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
         ascii_seg = noise_pattern.sub(" ", ascii_seg)
@@ -357,18 +536,16 @@ def clean_search_title(title):
         if len(words) >= 2:
             return " ".join(words[:7])
 
-    ascii_all = re.sub(r"[^\x20-\x7E]", " ", title)
-    ascii_all = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", ascii_all)
-    ascii_all = noise_pattern.sub(" ", ascii_all)
-    words = re.sub(r"\s+", " ", ascii_all).strip().split()
-    if len(words) >= 2:
-        return " ".join(words[:6])
+    # इंग्रजी नसल्यास देवनागरी गाण्याचे नाव घ्या
+    for seg in segments:
+        if generic_seg_pattern.search(seg):
+            continue
+        deva_seg = re.sub(r"[^\w\s\u0900-\u097F]", " ", seg)
+        deva_words = re.sub(r"\s+", " ", deva_seg).strip().split()
+        if len(deva_words) >= 2:
+            return " ".join(deva_words[:6])
 
-    # इंग्रजी शब्द नसल्यास देवनागरी (मराठी/हिंदी) गाण्याचे नाव ठेवा
-    deva_seg = re.split(r"[\|\-\–\—\[\]\(\)]", title)[0]
-    deva_seg = re.sub(r"[^\w\s\u0900-\u097F]", " ", deva_seg)
-    deva_words = re.sub(r"\s+", " ", deva_seg).strip().split()
-    return " ".join(deva_words[:6])
+    return ""
 
 
 @app.route("/")
@@ -509,14 +686,12 @@ def yt_search():
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
-    # १. जर सिंगल व्हिडिओ लिंक असेल (youtu.be/... किंवा watch?v=...) आणि playlist नसेल
     if is_url and vid_from_url and not plist_from_url:
         title, author, _ = fetch_video_meta(vid_from_url)
-        final_title = title or f"YouTube ({vid_from_url})"
+        final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
         META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
         return jsonify([{"id": vid_from_url, "title": final_title}])
 
-    # २. जर प्लेलिस्ट लिंक असेल तर yt-dlp ने यादी काढा
     if is_url and plist_from_url:
         target = f"https://www.youtube.com/playlist?list={plist_from_url}"
         max_items = 25
@@ -565,7 +740,7 @@ def yt_search():
 
         if is_url and vid_from_url:
             title, author, _ = fetch_video_meta(vid_from_url)
-            final_title = title or f"YouTube ({vid_from_url})"
+            final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
             META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
             return jsonify([{"id": vid_from_url, "title": final_title}])
 
@@ -574,7 +749,7 @@ def yt_search():
         print("Search Exception:", e)
         if is_url and vid_from_url:
             title, author, _ = fetch_video_meta(vid_from_url)
-            final_title = title or f"YouTube ({vid_from_url})"
+            final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
             META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
             return jsonify([{"id": vid_from_url, "title": final_title}])
         return jsonify([])
@@ -750,6 +925,7 @@ def yt_stream():
         "vid": vid,
         "song_title": raw_title,
         "clean_query": clean_title,
+        "matched_title": "",
         "status": "connecting",
         "source_used": "",
         "real_audio_started": False,
@@ -772,39 +948,15 @@ def yt_stream():
                     "-f", "bestaudio/best",
                     video_url
                 ],
-                8.0
+                7.5
             )
         ]
 
-        search_q = clean_title or clean_search_title(orig_query) or clean_search_title(author)
+        search_q = clean_title or clean_search_title(orig_query)
 
         if search_q:
-            stages.append(("jiosaavn_fallback", "jiosaavn", search_q, 9.0))
-            stages.append(
-                (
-                    "soundcloud_full",
-                    "ytdlp",
-                    [
-                        "--match-filter", "duration > 60",
-                        "--max-downloads", "1",
-                        "-f", "bestaudio[url!*=preview]/bestaudio/best",
-                        f"scsearch5:{search_q}"
-                    ],
-                    12.0
-                )
-            )
-            stages.append(
-                (
-                    "soundcloud_any",
-                    "ytdlp",
-                    [
-                        "--max-downloads", "1",
-                        "-f", "bestaudio/best",
-                        f"scsearch3:{search_q}"
-                    ],
-                    10.0
-                )
-            )
+            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 9.0))
+            stages.append(("soundcloud_exact", "soundcloud", search_q, 12.0))
 
         global_start = time.time()
         all_errors = []
@@ -814,12 +966,21 @@ def yt_stream():
                 LAST_LOG["source_used"] = stage_name
 
                 if mode == "jiosaavn":
-                    saavn_url = search_jiosaavn_track(arg_data)
+                    saavn_url, matched_name = search_jiosaavn_track(arg_data)
                     if not saavn_url:
-                        all_errors.append(f"[{stage_name}] no match for '{arg_data}'")
+                        all_errors.append(f"[{stage_name}] no close match for '{arg_data}'")
                         continue
+                    LAST_LOG["matched_title"] = matched_name
                     q, err_lines, cleanup = launch_direct_url_pipeline(saavn_url)
+                elif mode == "soundcloud":
+                    sc_url, matched_name = search_soundcloud_best(arg_data)
+                    if not sc_url:
+                        all_errors.append(f"[{stage_name}] no close match for '{arg_data}'")
+                        continue
+                    LAST_LOG["matched_title"] = matched_name
+                    q, err_lines, cleanup = launch_audio_pipeline(["-f", "bestaudio/best", sc_url])
                 else:
+                    LAST_LOG["matched_title"] = raw_title
                     q, err_lines, cleanup = launch_audio_pipeline(arg_data)
 
                 stage_start = time.time()
