@@ -42,6 +42,7 @@ LAST_LOG = {
     "roman_query": "",
     "matched_title": "",
     "chapters_found": 0,
+    "playlist_items_found": 0,
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -101,7 +102,8 @@ def is_invalid_yt_title(title):
         "consent",
         "video unavailable",
         "private video",
-        "members-only"
+        "members-only",
+        "deleted video"
     ]
     if t in ("youtube", "- youtube"):
         return True
@@ -317,7 +319,6 @@ def _single_lang_score(q_text, t_low, e_low):
     if title_hits == 0:
         return 0
 
-    # मूळ प्रश्नातील किमान ६५% शब्द शीर्षकात जुळलेच पाहिजेत
     ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.3) / len(q_phon)
     if ratio < 0.65:
         return 0
@@ -575,7 +576,6 @@ def extract_chapters_from_html(page_html):
     chapters = []
     seen = set()
 
-    # १. macroMarkersListItemRenderer किंवा chapterRenderer मधून गाणी व वेळ काढा
     for pat in (
         r'"macroMarkersListItemRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)',
         r'"chapterRenderer"\s*:\s*\{[^{}]*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)'
@@ -591,7 +591,6 @@ def extract_chapters_from_html(page_html):
                 seen.add(clean_t)
                 chapters.append({"title": clean_t, "start": int(ms_str) // 1000})
 
-    # २. shortDescription आणि attributedDescription दोन्ही तपासा
     if len(chapters) < 2:
         for d_pat in (
             r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"',
@@ -628,7 +627,6 @@ def fetch_video_meta(vid, need_chapters=False):
     if is_invalid_yt_title(title):
         title = ""
 
-    # १. Consent कुकीसह Watch पेजवरून शीर्षक आणि Chapters/Description काढा
     if not title or (need_chapters and not checked_full and len(chapters) < 2):
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
@@ -676,7 +674,6 @@ def fetch_video_meta(vid, need_chapters=False):
         except Exception as e:
             print("Watch HTML fallback warning:", e)
 
-    # २. oEmbed द्वारे शीर्षक तपासा
     if not title:
         for meta_api in (
             f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json",
@@ -694,7 +691,6 @@ def fetch_video_meta(vid, need_chapters=False):
             except Exception:
                 pass
 
-    # ३. पहिल्याच प्रयत्नात Chapters मिळवण्यासाठी yt-dlp metadata काढा
     if not title or (need_chapters and not checked_full and len(chapters) < 2):
         try:
             cmd = [
@@ -751,6 +747,69 @@ def fetch_video_meta(vid, need_chapters=False):
     return title, author, orig_query
 
 
+def _walk_playlist_videos(node, out_list, seen_ids):
+    if isinstance(node, dict):
+        pvr = node.get("playlistVideoRenderer")
+        if isinstance(pvr, dict):
+            vid = (pvr.get("videoId") or "").strip()
+            if vid and len(vid) == 11 and vid not in seen_ids:
+                title_obj = pvr.get("title") or {}
+                runs = title_obj.get("runs") or []
+                raw_t = "".join(r.get("text", "") for r in runs).strip()
+                if not raw_t:
+                    raw_t = (title_obj.get("simpleText") or "").strip()
+                raw_t = html.unescape(raw_t)
+                if raw_t and not is_invalid_yt_title(raw_t):
+                    seen_ids.add(vid)
+                    owner_runs = ((pvr.get("shortBylineText") or {}).get("runs")) or []
+                    author = "".join(r.get("text", "") for r in owner_runs).strip()
+                    out_list.append({"id": vid, "title": raw_t, "author": author})
+            return
+        for val in node.values():
+            _walk_playlist_videos(val, out_list, seen_ids)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_playlist_videos(item, out_list, seen_ids)
+
+
+def fetch_playlist_items_from_html(plist_id, max_items=25):
+    items = []
+    try:
+        plist_url = f"https://www.youtube.com/playlist?list={urllib.parse.quote(plist_id)}&hl=en"
+        req = urllib.request.Request(
+            plist_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+            m = re.search(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{', page_html)
+            if m:
+                start_idx = m.end() - 1
+                decoder = json.JSONDecoder()
+                yt_data, _ = decoder.raw_decode(page_html, start_idx)
+                raw_items = []
+                _walk_playlist_videos(yt_data, raw_items, set())
+                for it in raw_items[:max_items]:
+                    vid = it["id"]
+                    orig_t = it["title"]
+                    disp_t = devanagari_to_roman(orig_t) or orig_t
+                    META_CACHE[vid] = {
+                        "title": orig_t,
+                        "author": it.get("author", ""),
+                        "query": orig_t,
+                        "chapters": [],
+                        "checked_full": True
+                    }
+                    items.append({"id": vid, "title": disp_t})
+    except Exception as e:
+        print("Playlist HTML parse warning:", e)
+    return items
+
+
 def clean_search_title(title):
     if is_invalid_yt_title(title):
         return ""
@@ -768,7 +827,6 @@ def clean_search_title(title):
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
-    # १. आधी स्वच्छ इंग्रजी भाग निवडा
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -778,7 +836,6 @@ def clean_search_title(title):
         if len(words) >= 2:
             return " ".join(words[:5])
 
-    # २. इंग्रजी नसल्यास मराठी/हिंदी गाण्याचे नाव घ्या
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -962,8 +1019,16 @@ def yt_search():
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
+    # १. सिंगल व्हिडिओ लिंक असल्यास (v= किंवा youtu.be/ आणि list= नसल्यास)
     if is_url and vid_from_url and not plist_from_url:
         return jsonify(build_single_video_items(vid_from_url))
+
+    # २. प्लेलिस्ट लिंक असल्यास आधी थेट YouTube Playlist HTML मधून सर्व गाणी काढा
+    if is_url and plist_from_url:
+        html_items = fetch_playlist_items_from_html(plist_from_url, max_items=25)
+        if html_items:
+            LAST_LOG["playlist_items_found"] = len(html_items)
+            return jsonify(html_items)
 
     if is_url and plist_from_url:
         target = f"https://www.youtube.com/playlist?list={plist_from_url}"
@@ -981,6 +1046,7 @@ def yt_search():
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
+        "--extractor-args", "youtube:player_client=web,tv_simply",
         *get_proxy_args(),
         "--playlist-end", str(max_items),
         target
@@ -996,19 +1062,22 @@ def yt_search():
                 for entry in data["entries"]:
                     if not entry:
                         continue
-                    vid = entry.get("id", "")
-                    title = entry.get("title", "YouTube Audio")
+                    vid = (entry.get("id") or "").strip()
+                    title = (entry.get("title") or "YouTube Audio").strip()
                     author = entry.get("uploader", "") or entry.get("channel", "")
-                    if vid:
+                    if vid and len(vid) == 11 and not is_invalid_yt_title(title):
+                        disp_t = devanagari_to_roman(title) or title
                         META_CACHE[vid] = {"title": title, "author": author, "query": "" if is_url else q}
-                        items.append({"id": vid, "title": title})
-            elif data.get("id"):
-                vid = data.get("id")
-                title = data.get("title", "YouTube Audio")
+                        items.append({"id": vid, "title": disp_t})
+            elif data.get("id") and data.get("_type") != "playlist" and len(str(data.get("id"))) == 11:
+                vid = str(data.get("id")).strip()
+                title = (data.get("title") or "YouTube Audio").strip()
+                disp_t = devanagari_to_roman(title) or title
                 META_CACHE[vid] = {"title": title, "author": "", "query": "" if is_url else q}
-                items.append({"id": vid, "title": title})
+                items.append({"id": vid, "title": disp_t})
 
         if items:
+            LAST_LOG["playlist_items_found"] = len(items)
             return jsonify(items[:max_items])
 
         if is_url and vid_from_url:
