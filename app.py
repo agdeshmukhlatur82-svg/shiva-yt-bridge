@@ -542,6 +542,12 @@ def _parse_ts_to_sec(ts_str):
     return 0
 
 
+def _clean_chapter_song_title(cand):
+    cand = re.sub(r'^[\d\.\)\-\–\—\:\|\•\*\s]+', '', cand).strip()
+    cand = re.sub(r'[\-\–\—\:\|\s]*\(?\s*\d{1,2}:\d{2}(?::\d{2})?\s*\)?\s*$', '', cand).strip()
+    return cand
+
+
 def _parse_timestamps_from_text(desc_text):
     chapters = []
     seen = set()
@@ -549,10 +555,12 @@ def _parse_timestamps_from_text(desc_text):
         ln = line.strip()
         if not ln:
             continue
+        # नमुना १: 00:00 गाण्याचे नाव किंवा 1. 00:00 - गाण्याचे नाव
         m1 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
             ln
         )
+        # नमुना २: 1. गाण्याचे नाव - 00:00 किंवा गाण्याचे नाव (00:00)
         m2 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\]|\))?\s*$',
             ln
@@ -567,55 +575,156 @@ def _parse_timestamps_from_text(desc_text):
             start_s = _parse_ts_to_sec(m2.group(2))
 
         if cand:
-            cand = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', cand).strip()
-            if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end") and cand not in seen:
+            cand = _clean_chapter_song_title(cand)
+            if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end", "songs", "tracklist") and cand not in seen:
                 seen.add(cand)
                 chapters.append({"title": cand, "start": start_s})
+
+    # जर टाइमस्टॅम्प नसतील पण वर्णन क्रमांकित यादीत (1. गाणे, 2. गाणे...) असेल तर ती यादी उचला
+    if len(chapters) < 2:
+        numbered = []
+        seen_num = set()
+        for line in desc_text.splitlines():
+            ln = line.strip()
+            m_num = re.match(r'^0?([1-9]|[12]\d)[\.\)]\s+(.+)$', ln)
+            if m_num:
+                cand = _clean_chapter_song_title(m_num.group(2))
+                if len(cand) >= 3 and cand not in seen_num and "http" not in cand.lower():
+                    seen_num.add(cand)
+                    numbered.append({"title": cand, "start": len(numbered) * 240})
+        if len(numbered) >= 2:
+            chapters = numbered
+
+    return chapters
+
+
+def _extract_yt_text(title_obj):
+    if not isinstance(title_obj, dict):
+        return ""
+    if title_obj.get("simpleText"):
+        return html.unescape(str(title_obj["simpleText"])).strip()
+    runs = title_obj.get("runs")
+    if isinstance(runs, list):
+        return html.unescape("".join(str(r.get("text", "")) for r in runs)).strip()
+    return ""
+
+
+def _walk_yt_initial_data(node, chapters_out, seen_ch, desc_texts):
+    if isinstance(node, dict):
+        for ch_key in ("macroMarkersListItemRenderer", "chapterRenderer"):
+            item = node.get(ch_key)
+            if isinstance(item, dict):
+                t = _clean_chapter_song_title(_extract_yt_text(item.get("title")))
+                ms = item.get("timeRangeStartMillis")
+                if t and len(t) >= 3 and t.lower() not in ("intro", "start", "outro", "end") and t not in seen_ch:
+                    seen_ch.add(t)
+                    chapters_out.append({"title": t, "start": int(ms) // 1000 if ms is not None else 0})
+
+        for desc_key in ("attributedDescription", "attributedDescriptionBodyText"):
+            d_obj = node.get(desc_key)
+            if isinstance(d_obj, dict) and isinstance(d_obj.get("content"), str):
+                txt = d_obj["content"].strip()
+                if txt and txt not in desc_texts:
+                    desc_texts.append(txt)
+
+        if "description" in node and isinstance(node["description"], dict):
+            d_txt = _extract_yt_text(node["description"])
+            if d_txt and d_txt not in desc_texts:
+                desc_texts.append(d_txt)
+
+        for val in node.values():
+            _walk_yt_initial_data(val, chapters_out, seen_ch, desc_texts)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_yt_initial_data(item, chapters_out, seen_ch, desc_texts)
+
+
+def _finalize_chapters(chapters):
+    for i in range(len(chapters)):
+        if i + 1 < len(chapters) and chapters[i + 1].get("start", 0) > chapters[i].get("start", 0):
+            chapters[i]["end"] = chapters[i + 1]["start"]
+        else:
+            chapters[i]["end"] = chapters[i].get("start", 0) + 420
     return chapters
 
 
 def extract_chapters_from_html(page_html):
     chapters = []
     seen = set()
+    desc_texts = []
 
-    for pat in (
-        r'"macroMarkersListItemRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)',
-        r'"chapterRenderer"\s*:\s*\{[^{}]*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)'
+    # १. संपूर्ण ytInitialData JSON पार्स करून त्यातील सर्व Chapters आणि Description काढा
+    m_init = re.search(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{', page_html)
+    if m_init:
+        try:
+            decoder = json.JSONDecoder()
+            yt_data, _ = decoder.raw_decode(page_html, m_init.end() - 1)
+            _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
+        except Exception as e:
+            print("ytInitialData parse warning:", e)
+
+    # २. shortDescription आणि attributedDescription रेंजेक्स बॅकअप
+    for d_pat in (
+        r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"',
+        r'"attributedDescription(?:BodyText)?"\s*:\s*\{[^{}]{0,400}"content"\s*:\s*"((?:\\.|[^"\\])*)"'
     ):
-        for raw_t, ms_str in re.findall(pat, page_html):
+        for d_raw in re.findall(d_pat, page_html):
             try:
-                clean_t = json.loads(f'"{raw_t}"')
+                txt = json.loads(f'"{d_raw}"')
             except Exception:
-                clean_t = raw_t
-            clean_t = html.unescape(clean_t).strip()
-            clean_t = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', clean_t).strip()
-            if len(clean_t) >= 3 and clean_t.lower() not in ("intro", "start", "outro", "end") and clean_t not in seen:
-                seen.add(clean_t)
-                chapters.append({"title": clean_t, "start": int(ms_str) // 1000})
+                txt = d_raw.replace("\\n", "\n")
+            if txt and txt not in desc_texts:
+                desc_texts.append(txt)
 
     if len(chapters) < 2:
-        for d_pat in (
-            r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"',
-            r'"attributedDescription"\s*:\s*\{[^{}]{0,200}"content"\s*:\s*"((?:\\.|[^"\\])*)"'
-        ):
-            for d_raw in re.findall(d_pat, page_html):
-                try:
-                    desc_text = json.loads(f'"{d_raw}"')
-                except Exception:
-                    desc_text = d_raw.replace("\\n", "\n")
-                parsed = _parse_timestamps_from_text(desc_text)
-                if len(parsed) > len(chapters):
-                    chapters = parsed
+        for d_txt in desc_texts:
+            parsed = _parse_timestamps_from_text(d_txt)
+            if len(parsed) > len(chapters):
+                chapters = parsed
             if len(chapters) >= 2:
                 break
 
-    for i in range(len(chapters)):
-        if i + 1 < len(chapters) and chapters[i + 1].get("start", 0) > chapters[i].get("start", 0):
-            chapters[i]["end"] = chapters[i + 1]["start"]
-        else:
-            chapters[i]["end"] = chapters[i].get("start", 0) + 420
+    return _finalize_chapters(chapters)
 
-    return chapters
+
+def fetch_innertube_video_details(vid):
+    chapters = []
+    seen = set()
+    desc_texts = []
+    try:
+        api_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "IN"
+                }
+            },
+            "videoId": vid
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
+            if len(chapters) < 2:
+                for d_txt in desc_texts:
+                    parsed = _parse_timestamps_from_text(d_txt)
+                    if len(parsed) > len(chapters):
+                        chapters = parsed
+                    if len(chapters) >= 2:
+                        break
+    except Exception as e:
+        print("Innertube next warning:", e)
+    return _finalize_chapters(chapters)
 
 
 def fetch_video_meta(vid, need_chapters=False):
@@ -629,6 +738,7 @@ def fetch_video_meta(vid, need_chapters=False):
     if is_invalid_yt_title(title):
         title = ""
 
+    # १. Consent कुकीसह Watch पेजवरून शीर्षक आणि Chapters/Description काढा
     if not title or (need_chapters and not checked_full and len(chapters) < 2):
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
@@ -676,6 +786,7 @@ def fetch_video_meta(vid, need_chapters=False):
         except Exception as e:
             print("Watch HTML fallback warning:", e)
 
+    # २. oEmbed द्वारे शीर्षक तपासा
     if not title:
         for meta_api in (
             f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json",
@@ -693,6 +804,13 @@ def fetch_video_meta(vid, need_chapters=False):
             except Exception:
                 pass
 
+    # ३. Innertube /next API द्वारे जलद Chapters व Description तपासा
+    if need_chapters and len(chapters) < 2:
+        it_ch = fetch_innertube_video_details(vid)
+        if len(it_ch) > len(chapters):
+            chapters = it_ch
+
+    # ४. शेवटचा पर्याय: yt-dlp metadata मधून काढा
     if not title or (need_chapters and not checked_full and len(chapters) < 2):
         try:
             cmd = [
@@ -701,12 +819,12 @@ def fetch_video_meta(vid, need_chapters=False):
                 "--no-playlist",
                 "--no-warnings",
                 "--skip-download",
-                "--extractor-args", "youtube:player_client=mweb,tv_simply,web_embedded,android_vr",
+                "--extractor-args", "youtube:player_client=web,mweb,tv_simply",
                 "--dump-single-json",
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=14)
             if res.returncode == 0 and res.stdout.strip():
                 checked_full = True
                 info = json.loads(res.stdout)
@@ -718,7 +836,7 @@ def fetch_video_meta(vid, need_chapters=False):
                     ch_list = []
                     if info.get("chapters"):
                         for ch in info["chapters"]:
-                            ch_t = (ch.get("title") or "").strip()
+                            ch_t = _clean_chapter_song_title((ch.get("title") or "").strip())
                             if ch_t:
                                 ch_list.append({
                                     "title": ch_t,
@@ -726,12 +844,7 @@ def fetch_video_meta(vid, need_chapters=False):
                                     "end": int(ch.get("end_time") or (int(ch.get("start_time") or 0) + 420))
                                 })
                     elif info.get("description"):
-                        ch_list = _parse_timestamps_from_text(info["description"])
-                        for i in range(len(ch_list)):
-                            if i + 1 < len(ch_list):
-                                ch_list[i]["end"] = ch_list[i + 1]["start"]
-                            else:
-                                ch_list[i]["end"] = ch_list[i]["start"] + 420
+                        ch_list = _finalize_chapters(_parse_timestamps_from_text(info["description"]))
                     if len(ch_list) > len(chapters):
                         chapters = ch_list
         except Exception as e:
@@ -906,7 +1019,6 @@ def clean_search_title(title):
         r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection|all|songs?)\b",
         flags=re.I
     )
-    # दशक, श्रेणी किंवा चॅनेलचे नाव असलेले भाग (उदा. "1940's Vintage Hits") वगळा
     generic_seg_pattern = re.compile(
         r"(\b\d{2,4}'?s\b|vintage|retro|golden|evergreen|classic|melodies|best\s+of|top\s+\d+|"
         r"vol\.?\s*\d+|part\s*\d+|marathi\s*songs?|hindi\s*songs?|old\s*songs?|nonstop|superhit|"
@@ -917,7 +1029,6 @@ def clean_search_title(title):
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
-    # १. आधी स्वच्छ इंग्रजी गाण्याचे नाव शोधा
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -929,7 +1040,6 @@ def clean_search_title(title):
         if len(words) >= 2:
             return " ".join(words[:5])
 
-    # २. इंग्रजी नसल्यास मराठी/हिंदी गाण्याचे नाव घ्या
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -938,7 +1048,6 @@ def clean_search_title(title):
         if len(deva_words) >= 2:
             return " ".join(deva_words[:5])
 
-    # शेवटचा पर्याय: संपूर्ण शीर्षकातील अर्थपूर्ण शब्द
     fallback_clean = re.sub(r"\s*&\s*other.*$", "", title, flags=re.I)
     fallback_clean = re.sub(r"\b\d{2,4}'?s\b", " ", fallback_clean)
     fallback_clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", fallback_clean)
@@ -1419,11 +1528,9 @@ def yt_stream():
         stages = []
         search_q = clean_title or clean_search_title(orig_query)
 
-        # १. आधी JioSaavn वरून ०.५ सेकंदांत अचूक गाणे जोडा (विलंब टाळण्यासाठी)
         if search_q:
             stages.append(("jiosaavn_exact", "jiosaavn", search_q, 6.0))
 
-        # २. नंतर YouTube थेट स्ट्रीम आणि SoundCloud बॅकअप तपासा
         stages.append(("youtube_direct", "ytdlp", yt_args, 6.5))
         if search_q:
             stages.append(("soundcloud_exact", "soundcloud", search_q, 7.5))
