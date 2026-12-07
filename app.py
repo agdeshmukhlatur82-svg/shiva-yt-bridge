@@ -367,7 +367,7 @@ def _query_saavn_api(search_term):
             api_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             return data.get("results") or []
     except Exception as e:
@@ -426,10 +426,10 @@ def search_soundcloud_best(query):
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
-        f"scsearch6:{search_term}"
+        f"scsearch5:{search_term}"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7)
         if res.returncode != 0 or not res.stdout.strip():
             return "", ""
         data = json.loads(res.stdout)
@@ -706,7 +706,7 @@ def fetch_video_meta(vid, need_chapters=False):
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=18)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
             if res.returncode == 0 and res.stdout.strip():
                 checked_full = True
                 info = json.loads(res.stdout)
@@ -903,26 +903,33 @@ def clean_search_title(title):
 
     noise_pattern = re.compile(
         r"\b(official|video|audio|lyrical|lyrics|full\s*song|hd|4k|1080p|720p|status|from|"
-        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection|all)\b",
+        r"old\s*marathi\s*songs?|marathi\s*songs?|hindi\s*songs?|jukebox|nonstop|superhit|hits|collection|all|songs?)\b",
         flags=re.I
     )
+    # दशक, श्रेणी किंवा चॅनेलचे नाव असलेले भाग (उदा. "1940's Vintage Hits") वगळा
     generic_seg_pattern = re.compile(
-        r"(marathi\s*songs?|hindi\s*songs?|old\s*songs?|jukebox|nonstop|superhit|saregama|everest|t-series|rajshri|tips|"
-        r"चित्रपट\s*गीते|भावगीते|जुनी\s*गाणी|सदाबहार)",
+        r"(\b\d{2,4}'?s\b|vintage|retro|golden|evergreen|classic|melodies|best\s+of|top\s+\d+|"
+        r"vol\.?\s*\d+|part\s*\d+|marathi\s*songs?|hindi\s*songs?|old\s*songs?|nonstop|superhit|"
+        r"saregama|everest|t-series|rajshri|tips|ultra|shemaroo|venus|"
+        r"चित्रपट\s*गीते|भावगीते|जुनी\s*गाणी|सदाबहार|भक्तिगीते|अभंगवाणी|लोकगीते)",
         flags=re.I
     )
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
+    # १. आधी स्वच्छ इंग्रजी गाण्याचे नाव शोधा
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
-        ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
+        cleaned_seg = re.sub(r"\s*&\s*other.*$", "", seg, flags=re.I)
+        cleaned_seg = re.sub(r"\b(?:ft|feat)\.?\s+.*$", "", cleaned_seg, flags=re.I)
+        ascii_seg = re.sub(r"[^\x20-\x7E]", " ", cleaned_seg)
         ascii_seg = noise_pattern.sub(" ", ascii_seg)
         words = re.sub(r"\s+", " ", ascii_seg).strip().split()
         if len(words) >= 2:
             return " ".join(words[:5])
 
+    # २. इंग्रजी नसल्यास मराठी/हिंदी गाण्याचे नाव घ्या
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -931,8 +938,10 @@ def clean_search_title(title):
         if len(deva_words) >= 2:
             return " ".join(deva_words[:5])
 
-    # शेवटचा पर्याय: संपूर्ण शीर्षकातील पहिले ४ अर्थपूर्ण शब्द
-    fallback_clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", title)
+    # शेवटचा पर्याय: संपूर्ण शीर्षकातील अर्थपूर्ण शब्द
+    fallback_clean = re.sub(r"\s*&\s*other.*$", "", title, flags=re.I)
+    fallback_clean = re.sub(r"\b\d{2,4}'?s\b", " ", fallback_clean)
+    fallback_clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", fallback_clean)
     fallback_clean = noise_pattern.sub(" ", fallback_clean)
     fb_words = re.sub(r"\s+", " ", fallback_clean).strip().split()
     return " ".join(fb_words[:4])
@@ -1407,14 +1416,17 @@ def yt_stream():
             yt_args.extend(["--download-sections", f"*{ch_start}-{ch_end}"])
         yt_args.append(video_url)
 
-        stages = [
-            ("youtube_direct", "ytdlp", yt_args, 7.5)
-        ]
-
+        stages = []
         search_q = clean_title or clean_search_title(orig_query)
+
+        # १. आधी JioSaavn वरून ०.५ सेकंदांत अचूक गाणे जोडा (विलंब टाळण्यासाठी)
         if search_q:
-            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 7.0))
-            stages.append(("soundcloud_exact", "soundcloud", search_q, 9.0))
+            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 6.0))
+
+        # २. नंतर YouTube थेट स्ट्रीम आणि SoundCloud बॅकअप तपासा
+        stages.append(("youtube_direct", "ytdlp", yt_args, 6.5))
+        if search_q:
+            stages.append(("soundcloud_exact", "soundcloud", search_q, 7.5))
 
         try:
             for stage_name, mode, arg_data, max_wait in stages:
