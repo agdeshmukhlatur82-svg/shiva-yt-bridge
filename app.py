@@ -40,6 +40,7 @@ LAST_LOG = {
     "song_title": "",
     "clean_query": "",
     "matched_title": "",
+    "chapters_found": 0,
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -109,6 +110,67 @@ def is_invalid_yt_title(title):
     if re.match(r"^youtube\s*\([a-z0-9_-]{11}\)$", t):
         return True
     return False
+
+
+# --- देवनागरी ते रोमन (Phonetic) रूपांतरण ---
+def devanagari_to_roman(text):
+    if not text or not re.search(r"[\u0900-\u097F]", text):
+        return ""
+    vowels = {
+        "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+        "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ॲ": "a", "ऑ": "o"
+    }
+    matras = {
+        "ा": "a", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+        "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+        "ॅ": "a", "ॉ": "o", "्": ""
+    }
+    consonants = {
+        "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+        "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+        "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+        "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+        "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+        "य": "y", "र": "r", "ल": "l", "ळ": "l", "व": "v",
+        "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+        "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f"
+    }
+    nasals = {"ं": "n", "ँ": "n", "ः": "h"}
+
+    out = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in consonants:
+            out.append(consonants[ch])
+            nxt = text[i + 1] if (i + 1) < n else ""
+            if nxt in matras:
+                out.append(matras[nxt])
+                i += 2
+                continue
+            elif nxt and (nxt in consonants or nxt in vowels or nxt in nasals):
+                out.append("a")
+        elif ch in vowels:
+            out.append(vowels[ch])
+        elif ch in nasals:
+            out.append(nasals[ch])
+        elif ch in matras:
+            out.append(matras[ch])
+        else:
+            out.append(ch)
+        i += 1
+    res = "".join(out)
+    res = re.sub(r"[^a-zA-Z0-9\s]", " ", res)
+    return re.sub(r"\s+", " ", res).strip().lower()
+
+
+def phonetic_norm(word):
+    w = word.lower()
+    w = w.replace("w", "v").replace("ee", "i").replace("oo", "u").replace("aa", "a")
+    w = w.replace("sh", "s").replace("chh", "ch").replace("ph", "f")
+    w = w.replace("th", "t").replace("dh", "d").replace("bh", "b").replace("gh", "g").replace("kh", "k")
+    return w
 
 
 # --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि अचूक जुळणी शोध ---
@@ -227,29 +289,43 @@ def extract_keywords(text):
 
 def score_track_match(query, cand_title, cand_extra=""):
     q_words = extract_keywords(query)
+    roman_q = devanagari_to_roman(query)
+    if roman_q:
+        for rw in extract_keywords(roman_q):
+            if rw not in q_words:
+                q_words.append(rw)
+
     if not q_words:
         return 0
 
     t_low = html.unescape(cand_title or "").lower()
     e_low = html.unescape(cand_extra or "").lower()
     t_words = extract_keywords(t_low)
-    t_set = set(t_words)
-    all_set = t_set | set(extract_keywords(e_low))
+    e_words = extract_keywords(e_low)
 
-    title_hits = sum(1 for w in q_words if w in t_set)
-    any_hits = sum(1 for w in q_words if w in all_set)
+    t_phon = {phonetic_norm(w) for w in t_words}
+    all_phon = t_phon | {phonetic_norm(w) for w in e_words}
+
+    # मूळ आणि ध्वन्यात्मक शब्द तपासा
+    q_unique_phon = []
+    for w in q_words:
+        pw = phonetic_norm(w)
+        if pw and pw not in q_unique_phon:
+            q_unique_phon.append(pw)
+
+    title_hits = sum(1 for pw in q_unique_phon if pw in t_phon)
+    any_hits = sum(1 for pw in q_unique_phon if pw in all_phon)
 
     if title_hits == 0:
         return 0
 
-    # मूळ गाण्याचे नाव (पहिले २-३ शब्द) जुळल्यास मोठा बोनस द्या
-    core_q = q_words[:3]
-    core_hits = sum(1 for w in core_q if w in t_set)
-    denom = max(min(len(q_words), max(len(t_words), 2)), 1)
+    core_q = q_unique_phon[:3]
+    core_hits = sum(1 for pw in core_q if pw in t_phon)
+    denom = max(min(len(q_unique_phon), max(len(t_phon), 2)), 1)
     ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.4) / denom
 
     score = int(ratio * 100) + (core_hits * 20)
-    if " ".join(q_words[:2]) in t_low:
+    if len(q_words) >= 2 and " ".join(q_words[:2]) in t_low:
         score += 30
 
     for bad in ("remix", "lofi", "lo-fi", "slowed", "reverb", "8d", "karaoke", "ringtone", "instrumental", "cover"):
@@ -309,13 +385,14 @@ def search_jiosaavn_track(query):
 def search_soundcloud_best(query):
     if not query or len(query.strip()) < 2:
         return "", ""
+    search_term = devanagari_to_roman(query) or query.strip()
     cmd = [
         *get_ytdlp_cmd(),
         "--force-ipv4",
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
-        f"scsearch6:{query.strip()}"
+        f"scsearch6:{search_term}"
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
@@ -424,18 +501,59 @@ def cleanup_old_tts_jobs():
 
 def extract_chapters_from_html(page_html):
     chapters = []
-    matches = re.findall(
-        r'"chapterRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)',
-        page_html
-    )
-    for raw_t, ms_str in matches:
+    seen = set()
+
+    # १. YouTube च्या macroMarkersListItemRenderer किंवा chapterRenderer मधून गाणी काढा
+    for pat in (
+        r'"macroMarkersListItemRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"',
+        r'"chapterRenderer"\s*:\s*\{[^{}]*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\])*)"'
+    ):
+        for raw_t in re.findall(pat, page_html):
+            try:
+                clean_t = json.loads(f'"{raw_t}"')
+            except Exception:
+                clean_t = raw_t
+            clean_t = html.unescape(clean_t).strip()
+            clean_t = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', clean_t).strip()
+            if len(clean_t) >= 3 and clean_t.lower() not in ("intro", "start", "outro", "end") and clean_t not in seen:
+                seen.add(clean_t)
+                chapters.append({"title": clean_t})
+
+    if len(chapters) >= 2:
+        return chapters
+
+    # २. व्हिडिओच्या Description मधील Timestamps (00:00 गाण्याचे नाव) मधून यादी काढा
+    desc_match = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"', page_html)
+    if desc_match:
         try:
-            clean_t = bytes(raw_t, "utf-8").decode("unicode_escape")
+            desc_text = json.loads(f'"{desc_match.group(1)}"')
         except Exception:
-            clean_t = raw_t
-        clean_t = html.unescape(clean_t).strip()
-        if clean_t:
-            chapters.append({"title": clean_t, "start": int(ms_str) // 1000})
+            desc_text = desc_match.group(1).replace("\\n", "\n")
+
+        for line in desc_text.splitlines():
+            ln = line.strip()
+            if not ln:
+                continue
+            m1 = re.match(
+                r'^(?:\d+[\.\)\-]\s*)?(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
+                ln
+            )
+            m2 = re.match(
+                r'^(?:\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:\]|\))?\s*$',
+                ln
+            )
+            cand = ""
+            if m1 and len(m1.group(1).strip()) >= 3:
+                cand = m1.group(1).strip()
+            elif m2 and len(m2.group(1).strip()) >= 3:
+                cand = m2.group(1).strip()
+
+            if cand:
+                cand = re.sub(r'^[\d\.\)\-\–\—\:\|\s]+', '', cand).strip()
+                if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end") and cand not in seen:
+                    seen.add(cand)
+                    chapters.append({"title": cand})
+
     return chapters
 
 
@@ -467,8 +585,8 @@ def fetch_video_meta(vid):
             except Exception:
                 pass
 
-    # २. Consent कुकीसह थेट Watch पेजवरून शीर्षक आणि Chapters काढा
-    if not title or not chapters:
+    # २. Consent कुकीसह थेट Watch पेजवरून शीर्षक आणि Chapters/Description गाणी काढा
+    if not title or len(chapters) < 2:
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
             req = urllib.request.Request(
@@ -493,13 +611,15 @@ def fetch_video_meta(vid):
                             if not is_invalid_yt_title(cand):
                                 title = cand
                                 break
-                if not chapters:
-                    chapters = extract_chapters_from_html(page_html)
+                if len(chapters) < 2:
+                    found_ch = extract_chapters_from_html(page_html)
+                    if len(found_ch) > len(chapters):
+                        chapters = found_ch
         except Exception as e:
             print("Watch HTML fallback warning:", e)
 
-    # ३. तरीही शीर्षक न मिळाल्यास yt-dlp metadata मधून काढा
-    if not title:
+    # ३. तरीही शीर्षक किंवा चॅप्टर्स न मिळाल्यास yt-dlp metadata मधून काढा
+    if not title or len(chapters) < 2:
         try:
             cmd = [
                 *get_ytdlp_cmd(),
@@ -511,18 +631,21 @@ def fetch_video_meta(vid):
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=9)
             if res.returncode == 0 and res.stdout.strip():
                 info = json.loads(res.stdout)
                 cand = (info.get("title") or "").strip()
                 if not is_invalid_yt_title(cand):
                     title = cand
                     author = (info.get("uploader") or info.get("channel") or author).strip()
-                if not chapters and info.get("chapters"):
+                if len(chapters) < 2 and info.get("chapters"):
+                    ch_list = []
                     for ch in info["chapters"]:
                         ch_t = (ch.get("title") or "").strip()
                         if ch_t:
-                            chapters.append({"title": ch_t, "start": int(ch.get("start_time") or 0)})
+                            ch_list.append({"title": ch_t})
+                    if len(ch_list) > len(chapters):
+                        chapters = ch_list
         except Exception as e:
             print("yt-dlp metadata warning:", e)
 
@@ -712,8 +835,8 @@ def yt_last_log():
 def build_single_video_items(vid):
     title, author, _ = fetch_video_meta(vid)
     chapters = META_CACHE.get(vid, {}).get("chapters", [])
+    LAST_LOG["chapters_found"] = len(chapters)
 
-    # जर व्हिडिओमध्ये एकापेक्षा जास्त गाणी (Chapters) असतील, तर सर्व गाण्यांची स्वतंत्र यादी बनवा
     if len(chapters) >= 2:
         items = []
         for idx, ch in enumerate(chapters[:25]):
@@ -1008,7 +1131,7 @@ def yt_stream():
                         "-f", "bestaudio/best",
                         video_url
                     ],
-                    7.5
+                    4.5
                 )
             )
 
