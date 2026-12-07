@@ -72,6 +72,18 @@ def get_proxy_args():
     return ["--proxy", proxy] if proxy else []
 
 
+def extract_youtube_ids(url):
+    vid_match = re.search(
+        r"(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})",
+        url,
+        flags=re.I
+    )
+    list_match = re.search(r"[?&]list=([A-Za-z0-9_-]+)", url, flags=re.I)
+    vid = vid_match.group(1) if vid_match else ""
+    plist = list_match.group(1) if list_match else ""
+    return vid, plist
+
+
 def clean_tts_text(raw_text):
     if not raw_text:
         return ""
@@ -177,7 +189,6 @@ def clean_search_title(title):
         flags=re.I
     )
 
-    # शीर्षकाचे भाग (|) वेगळे करून पहिले स्वच्छ इंग्रजी गाण्याचे नाव काढा
     segments = re.split(r"[\|\-\–\—\[\]\(\)]", title)
     for seg in segments:
         ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
@@ -186,7 +197,6 @@ def clean_search_title(title):
         if len(words) >= 2:
             return " ".join(words[:7])
 
-    # पूर्ण शीर्षकातून फक्त इंग्रजी (ASCII) शब्द काढा
     ascii_all = re.sub(r"[^\x20-\x7E]", " ", title)
     ascii_all = re.sub(r"[\[\]\(\)\|\-\–\—]", " ", ascii_all)
     ascii_all = noise_pattern.sub(" ", ascii_all)
@@ -328,9 +338,27 @@ def yt_search():
     if not q:
         return jsonify([])
 
-    is_url = q.startswith("http://") or q.startswith("https://")
-    max_items = 25 if is_url else 10
-    target = q if is_url else f"ytsearch10:{q}"
+    q_lower = q.lower()
+    is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
+    vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
+
+    # १. जर सिंगल व्हिडिओ लिंक असेल (youtu.be/... किंवा watch?v=...) आणि playlist नसेल
+    if is_url and vid_from_url and not plist_from_url:
+        title, author, _ = fetch_video_meta(vid_from_url)
+        final_title = title or f"YouTube ({vid_from_url})"
+        META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+        return jsonify([{"id": vid_from_url, "title": final_title}])
+
+    # २. जर प्लेलिस्ट लिंक असेल तर yt-dlp ने यादी काढा
+    if is_url and plist_from_url:
+        target = f"https://www.youtube.com/playlist?list={plist_from_url}"
+        max_items = 25
+    elif is_url:
+        target = q
+        max_items = 25
+    else:
+        target = f"ytsearch10:{q}"
+        max_items = 10
 
     cmd = [
         *get_ytdlp_cmd(),
@@ -345,31 +373,44 @@ def yt_search():
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        if res.returncode != 0 or not res.stdout.strip():
-            return jsonify([])
-
-        data = json.loads(res.stdout)
         items = []
 
-        if "entries" in data and data["entries"]:
-            for entry in data["entries"]:
-                if not entry:
-                    continue
-                vid = entry.get("id", "")
-                title = entry.get("title", "YouTube Audio")
-                author = entry.get("uploader", "") or entry.get("channel", "")
-                if vid:
-                    META_CACHE[vid] = {"title": title, "author": author, "query": "" if is_url else q}
-                    items.append({"id": vid, "title": title})
-        elif data.get("id"):
-            vid = data.get("id")
-            title = data.get("title", "YouTube Audio")
-            META_CACHE[vid] = {"title": title, "author": "", "query": "" if is_url else q}
-            items.append({"id": vid, "title": title})
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if "entries" in data and data["entries"]:
+                for entry in data["entries"]:
+                    if not entry:
+                        continue
+                    vid = entry.get("id", "")
+                    title = entry.get("title", "YouTube Audio")
+                    author = entry.get("uploader", "") or entry.get("channel", "")
+                    if vid:
+                        META_CACHE[vid] = {"title": title, "author": author, "query": "" if is_url else q}
+                        items.append({"id": vid, "title": title})
+            elif data.get("id"):
+                vid = data.get("id")
+                title = data.get("title", "YouTube Audio")
+                META_CACHE[vid] = {"title": title, "author": "", "query": "" if is_url else q}
+                items.append({"id": vid, "title": title})
 
-        return jsonify(items[:max_items])
+        if items:
+            return jsonify(items[:max_items])
+
+        # जर लिंकमध्ये v= आणि list= दोन्ही असतील आणि प्लेलिस्ट चालली नाही, तर सिंगल व्हिडिओ वाजवा
+        if is_url and vid_from_url:
+            title, author, _ = fetch_video_meta(vid_from_url)
+            final_title = title or f"YouTube ({vid_from_url})"
+            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+            return jsonify([{"id": vid_from_url, "title": final_title}])
+
+        return jsonify([])
     except Exception as e:
         print("Search Exception:", e)
+        if is_url and vid_from_url:
+            title, author, _ = fetch_video_meta(vid_from_url)
+            final_title = title or f"YouTube ({vid_from_url})"
+            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": final_title}
+            return jsonify([{"id": vid_from_url, "title": final_title}])
         return jsonify([])
 
 
