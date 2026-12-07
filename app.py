@@ -206,6 +206,7 @@ def tts_prepare():
     data = request.get_json(silent=True) or {}
     raw_text = data.get("text") or request.form.get("text", "")
     voice = (data.get("voice") or request.form.get("voice") or "mr-IN-ManoharNeural").strip()
+    rate = (data.get("rate") or request.form.get("rate") or "+6%").strip()
 
     clean_text = clean_tts_text(raw_text)
     if not clean_text:
@@ -216,6 +217,7 @@ def tts_prepare():
         TTS_JOBS[job_id] = {
             "text": clean_text,
             "voice": voice or "mr-IN-ManoharNeural",
+            "rate": rate or "+6%",
             "ts": time.time()
         }
 
@@ -236,11 +238,12 @@ def tts_play():
 
     sentences = split_into_natural_sentences(job["text"])
     voice = job["voice"]
+    rate = job.get("rate", "+6%")
 
     def generate_stream():
         for sent in sentences:
             try:
-                mp3_bytes = synthesize_edge_tts(sent, voice=voice, rate="-4%")
+                mp3_bytes = synthesize_edge_tts(sent, voice=voice, rate=rate)
                 if mp3_bytes:
                     for i in range(0, len(mp3_bytes), 2048):
                         yield mp3_bytes[i:i + 2048]
@@ -256,7 +259,6 @@ def tts_play():
             "Connection": "close"
         }
     )
-
 
 @app.route("/tts", methods=["GET", "POST"])
 def tts_endpoint():
