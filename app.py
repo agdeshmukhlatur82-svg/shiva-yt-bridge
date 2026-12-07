@@ -94,7 +94,6 @@ def is_invalid_yt_title(title):
     if len(t) < 2:
         return True
     bad_phrases = [
-        "youtube",
         "before you continue",
         "sign in",
         "consent",
@@ -105,7 +104,7 @@ def is_invalid_yt_title(title):
     if t in ("youtube", "- youtube"):
         return True
     for bp in bad_phrases:
-        if bp in t and len(t) < 45:
+        if bp in t and len(t) < 50:
             return True
     if re.match(r"^youtube\s*\([a-z0-9_-]{11}\)$", t):
         return True
@@ -216,7 +215,8 @@ def decrypt_saavn_url(enc_url):
 _STOPWORDS = {
     "song", "songs", "marathi", "hindi", "video", "audio", "official", "full",
     "lyrical", "lyrics", "hd", "4k", "status", "from", "the", "a", "an", "of",
-    "and", "in", "on", "to", "by", "with", "new", "old", "hit", "hits", "superhit"
+    "and", "in", "on", "to", "by", "with", "new", "old", "hit", "hits", "superhit",
+    "ft", "feat", "title", "track", "movie", "film", "album", "zee", "saregama"
 }
 
 
@@ -232,26 +232,29 @@ def score_track_match(query, cand_title, cand_extra=""):
 
     t_low = html.unescape(cand_title or "").lower()
     e_low = html.unescape(cand_extra or "").lower()
-    t_words = set(extract_keywords(t_low))
-    all_words = t_words | set(extract_keywords(e_low))
+    t_words = extract_keywords(t_low)
+    t_set = set(t_words)
+    all_set = t_set | set(extract_keywords(e_low))
 
-    title_hits = sum(1 for w in q_words if w in t_words)
-    any_hits = sum(1 for w in q_words if w in all_words)
+    title_hits = sum(1 for w in q_words if w in t_set)
+    any_hits = sum(1 for w in q_words if w in all_set)
 
-    if title_hits == 0 and any_hits < len(q_words):
+    if title_hits == 0:
         return 0
 
-    ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.5) / len(q_words)
-    if ratio < 0.45:
-        return 0
+    # मूळ गाण्याचे नाव (पहिले २-३ शब्द) जुळल्यास मोठा बोनस द्या
+    core_q = q_words[:3]
+    core_hits = sum(1 for w in core_q if w in t_set)
+    denom = max(min(len(q_words), max(len(t_words), 2)), 1)
+    ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.4) / denom
 
-    score = int(ratio * 100)
+    score = int(ratio * 100) + (core_hits * 20)
     if " ".join(q_words[:2]) in t_low:
-        score += 25
+        score += 30
 
     for bad in ("remix", "lofi", "lo-fi", "slowed", "reverb", "8d", "karaoke", "ringtone", "instrumental", "cover"):
         if bad in t_low and bad not in query.lower():
-            score -= 30
+            score -= 35
 
     return max(score, 0)
 
@@ -277,7 +280,7 @@ def search_jiosaavn_track(query):
             best_url = ""
             best_title = ""
 
-            for item in results:
+            for idx, item in enumerate(results):
                 enc = (item.get("more_info") or {}).get("encrypted_media_url", "")
                 if not enc:
                     enc = item.get("encrypted_media_url", "")
@@ -287,6 +290,8 @@ def search_jiosaavn_track(query):
                 cand_title = html.unescape(item.get("title") or item.get("song") or "")
                 cand_sub = html.unescape(item.get("subtitle") or (item.get("more_info") or {}).get("album", ""))
                 sc = score_track_match(query, cand_title, cand_sub)
+                if idx == 0 and sc > 0:
+                    sc += 10
                 if sc > best_score:
                     dec = decrypt_saavn_url(enc)
                     if dec:
@@ -417,34 +422,53 @@ def cleanup_old_tts_jobs():
             del TTS_JOBS[k]
 
 
+def extract_chapters_from_html(page_html):
+    chapters = []
+    matches = re.findall(
+        r'"chapterRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+)"\s*\}\s*,\s*"timeRangeStartMillis"\s*:\s*(\d+)',
+        page_html
+    )
+    for raw_t, ms_str in matches:
+        try:
+            clean_t = bytes(raw_t, "utf-8").decode("unicode_escape")
+        except Exception:
+            clean_t = raw_t
+        clean_t = html.unescape(clean_t).strip()
+        if clean_t:
+            chapters.append({"title": clean_t, "start": int(ms_str) // 1000})
+    return chapters
+
+
 def fetch_video_meta(vid):
     cached = META_CACHE.get(vid, {})
     title = cached.get("title", "")
     author = cached.get("author", "")
     orig_query = cached.get("query", "")
+    chapters = cached.get("chapters", [])
 
     if is_invalid_yt_title(title):
         title = ""
 
-    # १. oEmbed द्वारे शीर्षक मिळवा
+    # १. oEmbed आणि noembed द्वारे शीर्षक मिळवा
     if not title:
-        try:
-            oembed_url = (
-                f"https://www.youtube.com/oembed?url="
-                f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
-            )
-            req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                cand = html.unescape(data.get("title", "")).strip()
-                if not is_invalid_yt_title(cand):
-                    title = cand
-                    author = html.unescape(data.get("author_name", "")).strip()
-        except Exception:
-            pass
+        for meta_api in (
+            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json",
+            f"https://noembed.com/embed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}"
+        ):
+            try:
+                req = urllib.request.Request(meta_api, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    cand = html.unescape(data.get("title", "")).strip()
+                    if not is_invalid_yt_title(cand):
+                        title = cand
+                        author = html.unescape(data.get("author_name", "")).strip()
+                        break
+            except Exception:
+                pass
 
-    # २. Consent कुकीसह थेट Watch पेजवरून og:title / meta title काढा
-    if not title:
+    # २. Consent कुकीसह थेट Watch पेजवरून शीर्षक आणि Chapters काढा
+    if not title or not chapters:
         try:
             watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
             req = urllib.request.Request(
@@ -457,19 +481,22 @@ def fetch_video_meta(vid):
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
                 page_html = resp.read().decode("utf-8", errors="ignore")
-                for pat in (
-                    r'<meta\s+property="og:title"\s+content="([^"]+)"',
-                    r'<meta\s+name="title"\s+content="([^"]+)"',
-                    r"<title>(.*?)\s*-\s*YouTube</title>"
-                ):
-                    m = re.search(pat, page_html, flags=re.I | re.S)
-                    if m:
-                        cand = html.unescape(m.group(1)).strip()
-                        if not is_invalid_yt_title(cand):
-                            title = cand
-                            break
+                if not title:
+                    for pat in (
+                        r'<meta\s+property="og:title"\s+content="([^"]+)"',
+                        r'<meta\s+name="title"\s+content="([^"]+)"',
+                        r"<title>(.*?)\s*-\s*YouTube</title>"
+                    ):
+                        m = re.search(pat, page_html, flags=re.I | re.S)
+                        if m:
+                            cand = html.unescape(m.group(1)).strip()
+                            if not is_invalid_yt_title(cand):
+                                title = cand
+                                break
+                if not chapters:
+                    chapters = extract_chapters_from_html(page_html)
         except Exception as e:
-            print("Watch HTML title fallback warning:", e)
+            print("Watch HTML fallback warning:", e)
 
     # ३. तरीही शीर्षक न मिळाल्यास yt-dlp metadata मधून काढा
     if not title:
@@ -480,23 +507,32 @@ def fetch_video_meta(vid):
                 "--no-playlist",
                 "--no-warnings",
                 "--skip-download",
-                "--print", "%(title)s|||%(uploader)s",
+                "--dump-single-json",
                 *get_proxy_args(),
                 f"https://www.youtube.com/watch?v={vid}"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             if res.returncode == 0 and res.stdout.strip():
-                parts = res.stdout.strip().split("|||")
-                cand = parts[0].strip()
+                info = json.loads(res.stdout)
+                cand = (info.get("title") or "").strip()
                 if not is_invalid_yt_title(cand):
                     title = cand
-                    if len(parts) > 1:
-                        author = parts[1].strip()
+                    author = (info.get("uploader") or info.get("channel") or author).strip()
+                if not chapters and info.get("chapters"):
+                    for ch in info["chapters"]:
+                        ch_t = (ch.get("title") or "").strip()
+                        if ch_t:
+                            chapters.append({"title": ch_t, "start": int(ch.get("start_time") or 0)})
         except Exception as e:
-            print("yt-dlp title fallback warning:", e)
+            print("yt-dlp metadata warning:", e)
 
     if title and not is_invalid_yt_title(title):
-        META_CACHE[vid] = {"title": title, "author": author, "query": orig_query or title}
+        META_CACHE[vid] = {
+            "title": title,
+            "author": author,
+            "query": orig_query or title,
+            "chapters": chapters
+        }
 
     return title, author, orig_query
 
@@ -518,7 +554,6 @@ def clean_search_title(title):
 
     segments = [s.strip() for s in re.split(r"[\|\-\–\—\[\]\(\)]", title) if s.strip()]
 
-    # आधी गैर-सामान्य (खऱ्या गाण्याचे नाव असलेला) इंग्रजी भाग निवडा
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
@@ -526,24 +561,22 @@ def clean_search_title(title):
         ascii_seg = noise_pattern.sub(" ", ascii_seg)
         words = re.sub(r"\s+", " ", ascii_seg).strip().split()
         if len(words) >= 2:
-            return " ".join(words[:7])
+            return " ".join(words[:6])
 
-    # नंतर कोणताही स्वच्छ इंग्रजी भाग निवडा
     for seg in segments:
         ascii_seg = re.sub(r"[^\x20-\x7E]", " ", seg)
         ascii_seg = noise_pattern.sub(" ", ascii_seg)
         words = re.sub(r"\s+", " ", ascii_seg).strip().split()
         if len(words) >= 2:
-            return " ".join(words[:7])
+            return " ".join(words[:6])
 
-    # इंग्रजी नसल्यास देवनागरी गाण्याचे नाव घ्या
     for seg in segments:
         if generic_seg_pattern.search(seg):
             continue
         deva_seg = re.sub(r"[^\w\s\u0900-\u097F]", " ", seg)
         deva_words = re.sub(r"\s+", " ", deva_seg).strip().split()
         if len(deva_words) >= 2:
-            return " ".join(deva_words[:6])
+            return " ".join(deva_words[:5])
 
     return ""
 
@@ -676,6 +709,30 @@ def yt_last_log():
     return jsonify(LAST_LOG)
 
 
+def build_single_video_items(vid):
+    title, author, _ = fetch_video_meta(vid)
+    chapters = META_CACHE.get(vid, {}).get("chapters", [])
+
+    # जर व्हिडिओमध्ये एकापेक्षा जास्त गाणी (Chapters) असतील, तर सर्व गाण्यांची स्वतंत्र यादी बनवा
+    if len(chapters) >= 2:
+        items = []
+        for idx, ch in enumerate(chapters[:25]):
+            ch_id = f"{vid}__ch__{idx}"
+            ch_title = ch["title"]
+            META_CACHE[ch_id] = {
+                "title": ch_title,
+                "author": author,
+                "query": ch_title,
+                "base_vid": vid
+            }
+            items.append({"id": ch_id, "title": ch_title})
+        return items
+
+    final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid})"
+    META_CACHE[vid] = {"title": final_title, "author": author, "query": title, "chapters": chapters}
+    return [{"id": vid, "title": final_title}]
+
+
 @app.route("/yt_search")
 def yt_search():
     q = request.args.get("q", "").strip()
@@ -687,10 +744,7 @@ def yt_search():
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
     if is_url and vid_from_url and not plist_from_url:
-        title, author, _ = fetch_video_meta(vid_from_url)
-        final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
-        META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
-        return jsonify([{"id": vid_from_url, "title": final_title}])
+        return jsonify(build_single_video_items(vid_from_url))
 
     if is_url and plist_from_url:
         target = f"https://www.youtube.com/playlist?list={plist_from_url}"
@@ -739,19 +793,13 @@ def yt_search():
             return jsonify(items[:max_items])
 
         if is_url and vid_from_url:
-            title, author, _ = fetch_video_meta(vid_from_url)
-            final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
-            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
-            return jsonify([{"id": vid_from_url, "title": final_title}])
+            return jsonify(build_single_video_items(vid_from_url))
 
         return jsonify([])
     except Exception as e:
         print("Search Exception:", e)
         if is_url and vid_from_url:
-            title, author, _ = fetch_video_meta(vid_from_url)
-            final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid_from_url})"
-            META_CACHE[vid_from_url] = {"title": final_title, "author": author, "query": title}
-            return jsonify([{"id": vid_from_url, "title": final_title}])
+            return jsonify(build_single_video_items(vid_from_url))
         return jsonify([])
 
 
@@ -913,16 +961,26 @@ def launch_direct_url_pipeline(direct_url):
 
 @app.route("/yt_stream")
 def yt_stream():
-    vid = request.args.get("id", "").strip()
-    if not vid:
+    raw_id = request.args.get("id", "").strip()
+    if not raw_id:
         return "Missing video ID", 400
 
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    raw_title, author, orig_query = fetch_video_meta(vid)
+    is_chapter = "__ch__" in raw_id
+    base_vid = raw_id.split("__ch__")[0] if is_chapter else raw_id
+
+    if is_chapter and raw_id in META_CACHE:
+        cached = META_CACHE[raw_id]
+        raw_title = cached.get("title", "")
+        author = cached.get("author", "")
+        orig_query = cached.get("query", raw_title)
+    else:
+        raw_title, author, orig_query = fetch_video_meta(base_vid)
+
+    video_url = f"https://www.youtube.com/watch?v={base_vid}"
     clean_title = clean_search_title(raw_title)
 
     LAST_LOG.update({
-        "vid": vid,
+        "vid": raw_id,
         "song_title": raw_title,
         "clean_query": clean_title,
         "matched_title": "",
@@ -938,19 +996,21 @@ def yt_stream():
         if VALID_SILENT_MP3:
             yield VALID_SILENT_MP3 * 2
 
-        stages = [
-            (
-                "youtube_direct",
-                "ytdlp",
-                [
-                    "--extractor-args", "youtube:player_client=android_vr,tv_simply,web_embedded",
-                    *get_proxy_args(),
-                    "-f", "bestaudio/best",
-                    video_url
-                ],
-                7.5
+        stages = []
+        if not is_chapter:
+            stages.append(
+                (
+                    "youtube_direct",
+                    "ytdlp",
+                    [
+                        "--extractor-args", "youtube:player_client=android_vr,tv_simply,web_embedded",
+                        *get_proxy_args(),
+                        "-f", "bestaudio/best",
+                        video_url
+                    ],
+                    7.5
+                )
             )
-        ]
 
         search_q = clean_title or clean_search_title(orig_query)
 
