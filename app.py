@@ -38,6 +38,10 @@ TTS_JOBS = {}
 TTS_LOCK = threading.Lock()
 
 _MARATHI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+_AUTH_COOKIE_NAMES = {
+    "LOGIN_INFO", "SAPISID", "SID", "HSID", "SSID", "APISID",
+    "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID"
+}
 
 
 def _load_cache():
@@ -124,6 +128,7 @@ def _sanitize_netscape_cookies(raw_ck):
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     out_lines = ["# Netscape HTTP Cookie File"]
     valid_count = 0
+    has_auth = False
 
     for raw_ln in content.splitlines():
         ln = raw_ln.strip()
@@ -134,15 +139,19 @@ def _sanitize_netscape_cookies(raw_ck):
         if "\t" in ln:
             parts = ln.split("\t")
             if len(parts) >= 7:
+                if parts[5] in _AUTH_COOKIE_NAMES:
+                    has_auth = True
                 out_lines.append("\t".join(parts[:6]) + "\t" + "\t".join(parts[6:]))
                 valid_count += 1
                 continue
         parts = ln.split()
         if len(parts) >= 7:
+            if parts[5] in _AUTH_COOKIE_NAMES:
+                has_auth = True
             out_lines.append("\t".join(parts[:6]) + "\t" + " ".join(parts[6:]))
             valid_count += 1
 
-    return "\n".join(out_lines) + "\n", valid_count
+    return "\n".join(out_lines) + "\n", valid_count, has_auth
 
 
 def ensure_cookie_file():
@@ -150,7 +159,7 @@ def ensure_cookie_file():
     if not raw_ck:
         return ""
     try:
-        clean_content, count = _sanitize_netscape_cookies(raw_ck)
+        clean_content, count, _ = _sanitize_netscape_cookies(raw_ck)
         if count == 0:
             return ""
         with open(COOKIE_FILE, "w", encoding="utf-8") as f:
@@ -175,6 +184,7 @@ LAST_LOG = {
     "playlist_source": "",
     "cookies_configured": False,
     "cookie_lines_valid": 0,
+    "has_auth_cookies": False,
     "status": "idle",
     "source_used": "",
     "pipeline_mode": "",
@@ -857,7 +867,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. Deno JS Runtime + Zero-Hang (retries: 0) द्वारे ऑडिओ लिंक काढणे ---
+# --- १. Deno JS Runtime + Proxy Retry व Direct-Cookies पर्यायासह ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
@@ -913,14 +923,17 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
 
     attempts = []
     if proxy and ck_path:
-        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("proxy_cookies_web_embedded", proxy, ck_path, ["web_embedded"]))
+        attempts.append(("proxy_cookies_tv_1", proxy, ck_path, ["tv_samsung", "tv"]))
+        attempts.append(("proxy_cookies_mweb", proxy, ck_path, ["mweb"]))
+        attempts.append(("proxy_cookies_tv_2", proxy, ck_path, ["tv_samsung", "tv"]))
+        attempts.append(("direct_cookies_tv", None, ck_path, ["tv_samsung", "tv"]))
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
     elif ck_path:
-        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("cookies_web_embedded", None, ck_path, ["web_embedded"]))
+        attempts.append(("direct_cookies_tv", None, ck_path, ["tv_samsung", "tv"]))
+        attempts.append(("direct_cookies_mweb", None, ck_path, ["mweb"]))
     elif proxy:
-        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
+        attempts.append(("proxy_visionos_1", proxy, None, ["visionos"]))
+        attempts.append(("proxy_visionos_2", proxy, None, ["visionos"]))
     else:
         attempts.append(("direct_visionos", None, None, ["visionos"]))
 
@@ -938,7 +951,7 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
             "no_warnings": True,
             "noplaylist": True,
             "nocheckcertificate": True,
-            "socket_timeout": 6,
+            "socket_timeout": 5,
             "retries": 0,
             "extractor_retries": 0,
             "fragment_retries": 0,
@@ -1017,7 +1030,7 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
         RESOLVE_LOCK.release()
 
 
-# --- फक्त वेगळ्या व्हिडिओच्या प्लेलिस्टसाठी गाणे सुरू झाल्यावर पुढील गाणे प्री-फेच करणे ---
+# --- वेगळ्या व्हिडिओच्या प्लेलिस्टसाठी चालू गाणे सुरू झाल्यावर पुढील गाणे प्री-फेच करणे ---
 def _schedule_prefetch_next(current_id):
     def _worker():
         time.sleep(6.0)
@@ -1152,7 +1165,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
     cookie_args = get_cookie_args() if "cookies" in tag else []
-    client_arg = "visionos" if "visionos" in tag else "tv_samsung,tv"
+    client_arg = "visionos" if "visionos" in tag else ("mweb" if "mweb" in tag else "tv_samsung,tv")
     _, deno_p, node_p = detect_js_runtimes()
     js_args = ["--js-runtimes", f"deno:{deno_p}"] if deno_p else (["--js-runtimes", f"node:{node_p}"] if node_p else [])
 
@@ -1190,13 +1203,13 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
 # --- वेब रूट्स ---
 @app.route("/")
 def home():
-    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
+    _, ck_count, has_auth = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
     _, deno_p, node_p = detect_js_runtimes()
     ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_deno_zero_hang",
+        "mode": "youtube_deno_retry_fallback",
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
         "node_path": node_p,
@@ -1206,6 +1219,7 @@ def home():
         "proxy_scheme": get_proxy_scheme(),
         "cookies_configured": ck_count > 0,
         "cookie_lines_valid": ck_count,
+        "has_auth_cookies": has_auth,
         "cached_tracks": len(META_CACHE),
         "cached_streams": len(STREAM_URL_CACHE),
         "queue_size": len(LAST_QUEUE)
@@ -1220,7 +1234,7 @@ def yt_test():
         if parsed_v:
             vid = parsed_v
     t0 = time.time()
-    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
+    _, ck_count, has_auth = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
     _, deno_p, node_p = detect_js_runtimes()
     ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
 
@@ -1246,6 +1260,7 @@ def yt_test():
         "proxy_configured": bool(get_proxy()),
         "proxy_scheme": get_proxy_scheme(),
         "cookie_lines_valid": ck_count,
+        "has_auth_cookies": has_auth,
         "chapters_found": len(chapters),
         "extracted_songs": [c["title"] for c in chapters[:15]],
         "audio_url_found": bool(u),
@@ -1519,13 +1534,14 @@ def yt_stream():
                 LAST_QUEUE[:] = q_disk
         raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
 
-    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
+    _, ck_count, has_auth = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
 
     LAST_LOG.update({
         "vid": raw_id,
         "song_title": raw_title,
         "cookies_configured": ck_count > 0,
         "cookie_lines_valid": ck_count,
+        "has_auth_cookies": has_auth,
         "status": "resolving_url",
         "source_used": "",
         "pipeline_mode": "",
@@ -1566,6 +1582,9 @@ def yt_stream():
                 LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                 if not audio_url:
+                    if attempt == 0 and (time.time() - t0 < 14.0):
+                        time.sleep(0.8)
+                        continue
                     LAST_LOG["status"] = "url_resolve_failed"
                     return
 
