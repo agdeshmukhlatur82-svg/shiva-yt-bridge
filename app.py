@@ -25,11 +25,38 @@ except ImportError:
 
 app = Flask(__name__)
 
-META_CACHE = {}
+CACHE_FILE = "/tmp/shiva_meta_cache.json"
+CACHE_LOCK = threading.Lock()
 TTS_JOBS = {}
 TTS_LOCK = threading.Lock()
 
 _MARATHI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _load_meta_cache():
+    try:
+        if os.path.exists(CACHE_FILE):
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception as e:
+        print("Cache load warning:", e)
+    return {}
+
+
+def _save_meta_cache():
+    try:
+        with CACHE_LOCK:
+            tmp_path = CACHE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(META_CACHE, f, ensure_ascii=False)
+            os.replace(tmp_path, CACHE_FILE)
+    except Exception as e:
+        print("Cache save warning:", e)
+
+
+META_CACHE = _load_meta_cache()
 
 
 def get_ytdlp_cmd():
@@ -313,7 +340,6 @@ _STOPWORDS = {
     "duet", "duets", "special", "part", "vol", "episode", "best", "top", "evergreen"
 }
 
-# पडताळणीसाठी सामान्य हिंदी/मराठी प्रत्यय (ज्यामुळे भलते गाणे जुळू नये)
 _WEAK_FILLERS = {
     "ka", "ki", "ke", "ko", "se", "me", "mein", "pe", "par", "hai", "hain", "ho", "hoon",
     "tha", "thi", "the", "na", "ne", "ni", "re", "ri", "o", "aa", "ye", "wo", "jo", "so",
@@ -349,7 +375,6 @@ def _single_lang_score(q_text, t_low, e_low):
     all_title_hits = sum(1 for pw in q_all_phon if pw in t_phon)
     any_hits = sum(1 for pw in q_all_phon if pw in all_phon)
 
-    # मूळ विशिष्ट शब्दांपैकी किमान ७५% शब्द उमेदवार गाण्याच्या शीर्षकात जुळलेच पाहिजेत
     if dist_title_hits == 0:
         return 0
     if (dist_title_hits / len(q_dist_phon)) < 0.75:
@@ -902,6 +927,24 @@ def _task_oembed(vid):
     return "", "", []
 
 
+def _store_chapter_entries(vid, author, chapters):
+    items = []
+    for idx, ch in enumerate(chapters[:25]):
+        ch_id = f"{vid}__ch__{idx}"
+        ch_title = ch["title"]
+        disp_title = devanagari_to_roman(ch_title) or ch_title
+        META_CACHE[ch_id] = {
+            "title": ch_title,
+            "author": author,
+            "query": ch_title,
+            "base_vid": vid,
+            "start": ch.get("start", 0),
+            "end": ch.get("end", 420)
+        }
+        items.append({"id": ch_id, "title": disp_title})
+    return items
+
+
 def fetch_video_meta(vid, need_chapters=False):
     cached = META_CACHE.get(vid, {})
     title = cached.get("title", "")
@@ -950,6 +993,9 @@ def fetch_video_meta(vid, need_chapters=False):
             "chapters": chapters,
             "checked_full": need_chapters or checked_full or (len(chapters) >= 2)
         }
+        if len(chapters) >= 2:
+            _store_chapter_entries(vid, author, chapters)
+        _save_meta_cache()
 
     return title, author, orig_query
 
@@ -989,6 +1035,8 @@ def fetch_playlist_items_from_rss(plist_id, max_items=25):
                         "checked_full": True
                     }
                     items.append({"id": vid, "title": disp_t})
+        if items:
+            _save_meta_cache()
     except Exception as e:
         print("Playlist RSS warning:", e)
     return items
@@ -1053,6 +1101,8 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
                     "checked_full": True
                 }
                 items.append({"id": vid, "title": disp_t})
+        if items:
+            _save_meta_cache()
     except Exception as e:
         print("Playlist Innertube warning:", e)
     return items
@@ -1237,20 +1287,8 @@ def build_single_video_items(vid):
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
     if len(chapters) >= 2:
-        items = []
-        for idx, ch in enumerate(chapters[:25]):
-            ch_id = f"{vid}__ch__{idx}"
-            ch_title = ch["title"]
-            disp_title = devanagari_to_roman(ch_title) or ch_title
-            META_CACHE[ch_id] = {
-                "title": ch_title,
-                "author": author,
-                "query": ch_title,
-                "base_vid": vid,
-                "start": ch.get("start", 0),
-                "end": ch.get("end", 420)
-            }
-            items.append({"id": ch_id, "title": disp_title})
+        items = _store_chapter_entries(vid, author, chapters)
+        _save_meta_cache()
         return items
 
     final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid})"
@@ -1262,6 +1300,7 @@ def build_single_video_items(vid):
         "chapters": chapters,
         "checked_full": True
     }
+    _save_meta_cache()
     return [{"id": vid, "title": disp_title}]
 
 
@@ -1338,6 +1377,7 @@ def yt_search():
                 items.append({"id": vid, "title": disp_t})
 
         if items:
+            _save_meta_cache()
             LAST_LOG["playlist_items_found"] = len(items)
             LAST_LOG["playlist_source"] = "ytdlp_flat"
             return jsonify(items[:max_items])
@@ -1519,15 +1559,37 @@ def yt_stream():
     base_vid = raw_id.split("__ch__")[0] if is_chapter else raw_id
     ch_start = 0
     ch_end = 420
+    raw_title = ""
+    author = ""
+    orig_query = ""
 
-    if is_chapter and raw_id in META_CACHE:
-        cached = META_CACHE[raw_id]
-        raw_title = cached.get("title", "")
-        author = cached.get("author", "")
-        orig_query = cached.get("query", raw_title)
-        ch_start = cached.get("start", 0)
-        ch_end = cached.get("end", ch_start + 420)
+    if is_chapter:
+        if raw_id not in META_CACHE:
+            META_CACHE.update(_load_meta_cache())
+        if raw_id not in META_CACHE:
+            fetch_video_meta(base_vid, need_chapters=True)
+
+        cached = META_CACHE.get(raw_id)
+        if cached:
+            raw_title = cached.get("title", "")
+            author = cached.get("author", "")
+            orig_query = cached.get("query", raw_title)
+            ch_start = cached.get("start", 0)
+            ch_end = cached.get("end", ch_start + 420)
+        else:
+            try:
+                ch_idx = int(raw_id.split("__ch__")[1])
+                ch_list = META_CACHE.get(base_vid, {}).get("chapters", [])
+                if 0 <= ch_idx < len(ch_list):
+                    raw_title = ch_list[ch_idx].get("title", "")
+                    orig_query = raw_title
+                    ch_start = ch_list[ch_idx].get("start", 0)
+                    ch_end = ch_list[ch_idx].get("end", ch_start + 420)
+            except Exception:
+                pass
     else:
+        if raw_id not in META_CACHE:
+            META_CACHE.update(_load_meta_cache())
         raw_title, author, orig_query = fetch_video_meta(base_vid, need_chapters=False)
 
     video_url = f"https://www.youtube.com/watch?v={base_vid}"
@@ -1555,6 +1617,12 @@ def yt_stream():
         global_start = time.time()
         all_errors = []
 
+        if is_chapter and not raw_title:
+            LAST_LOG["status"] = "chapter_not_found"
+            LAST_LOG["error"] = f"Chapter metadata missing for {raw_id}"
+            out_q.put(None)
+            return
+
         yt_args = [
             "--extractor-args", "youtube:player_client=tv_simply,web_embedded,mweb",
             *get_proxy_args(),
@@ -1567,14 +1635,11 @@ def yt_stream():
         stages = []
         search_q = clean_title or clean_search_title(orig_query)
 
-        # १. JioSaavn वर काटेकोर गाणे जुळल्यास ०.७ सेकंदांत सुरू करा
         if search_q:
             stages.append(("jiosaavn_exact", "jiosaavn", search_q, 4.5))
 
-        # २. JioSaavn वर न जुळल्यास (उदा. ज्यूकबॉक्स) प्रॉक्सीद्वारे थेट YouTube वाजवा
         stages.append(("youtube_direct", "ytdlp", yt_args, 9.5))
 
-        # ३. शेवटचा पर्याय: SoundCloud काटेकोर जुळणी
         if search_q:
             stages.append(("soundcloud_exact", "soundcloud", search_q, 6.5))
 
