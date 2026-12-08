@@ -15,6 +15,7 @@ import traceback
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 try:
@@ -520,20 +521,60 @@ def _store_chapter_entries(vid, author, chapters):
     return items
 
 
-def fetch_video_meta(vid, need_chapters=False):
-    cached = META_CACHE.get(vid, {})
-    title = cached.get("title", "")
-    author = cached.get("author", "")
-    chapters = cached.get("chapters", [])
-    duration = cached.get("duration", 0)
-    checked_full = cached.get("checked_full", False)
+# --- जलद समांतर मेटाडेटा व Chapters शोध (प्रॉक्सी + थेट दोन्ही मार्गांनी) ---
+def _meta_task_watch_html(vid, use_proxy=False):
+    title, author, chapters, duration, got_full = "", "", [], 0, False
+    seen, desc_texts = set(), []
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
+        req = urllib.request.Request(
+            watch_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
+            }
+        )
+        with urlopen_yt(req, timeout=6.0, use_proxy=use_proxy) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+            for var_pat in (
+                r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*\{',
+                r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{'
+            ):
+                m_json = re.search(var_pat, page_html)
+                if m_json:
+                    try:
+                        decoder = json.JSONDecoder()
+                        obj, _ = decoder.raw_decode(page_html, m_json.end() - 1)
+                        vd = obj.get("videoDetails") or {}
+                        if vd.get("videoId") == vid:
+                            got_full = True
+                            t_cand = html.unescape(vd.get("title") or "").strip()
+                            if t_cand and not is_invalid_yt_title(t_cand):
+                                title = t_cand
+                            if vd.get("author"):
+                                author = html.unescape(vd["author"]).strip()
+                            if vd.get("lengthSeconds"):
+                                duration = int(vd["lengthSeconds"])
+                            if vd.get("shortDescription"):
+                                desc_texts.append(vd["shortDescription"])
+                        _walk_yt_initial_data(obj, chapters, seen, desc_texts)
+                    except Exception:
+                        pass
 
-    if is_invalid_yt_title(title):
-        title = ""
+            if len(chapters) < 2:
+                for d_txt in desc_texts:
+                    parsed = _parse_timestamps_from_text(d_txt)
+                    if len(parsed) > len(chapters):
+                        chapters = parsed
+                    if len(chapters) >= 2:
+                        break
+    except Exception as e:
+        print(f"Watch HTML meta warning (proxy={use_proxy}):", e)
+    return title, author, _finalize_chapters(chapters, duration), duration, got_full or (len(chapters) >= 2)
 
-    if title and (not need_chapters or checked_full or len(chapters) >= 2):
-        return title, author
 
+def _meta_task_innertube_player(vid, use_proxy=True):
     try:
         api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         body = json.dumps({
@@ -555,54 +596,107 @@ def fetch_video_meta(vid, need_chapters=False):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urlopen_yt(req, timeout=4.5) as resp:
+        with urlopen_yt(req, timeout=7.0, use_proxy=use_proxy) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             vd = data.get("videoDetails") or {}
-            t_cand = html.unescape(vd.get("title") or "").strip()
-            if t_cand and not is_invalid_yt_title(t_cand):
-                title = t_cand
-            if vd.get("author"):
-                author = html.unescape(vd["author"]).strip()
-            if vd.get("lengthSeconds"):
-                duration = int(vd["lengthSeconds"])
+            t = html.unescape(vd.get("title") or "").strip()
+            auth = html.unescape(vd.get("author") or "").strip()
+            dur = int(vd.get("lengthSeconds") or 0)
             desc = vd.get("shortDescription") or ""
-            if desc and len(chapters) < 2:
-                chapters = _finalize_chapters(_parse_timestamps_from_text(desc), duration)
+            ch = _finalize_chapters(_parse_timestamps_from_text(desc), dur) if desc else []
+            got_full = bool(desc or ch or dur)
+            return (t if not is_invalid_yt_title(t) else ""), auth, ch, dur, got_full
     except Exception as e:
-        print("Player meta warning:", e)
+        print(f"Innertube player meta warning (proxy={use_proxy}):", e)
+        return "", "", [], 0, False
 
-    if need_chapters and len(chapters) < 2:
-        try:
-            next_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
-            body = json.dumps({
-                "context": {
-                    "client": {
-                        "clientName": "WEB",
-                        "clientVersion": "2.20241126.01.00",
-                        "hl": "en",
-                        "gl": "IN"
-                    }
-                },
-                "videoId": vid
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                next_url,
-                data=body,
-                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
-            )
-            with urlopen_yt(req, timeout=4.5) as resp:
-                yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                ch_out, seen_ch, desc_texts = [], set(), []
-                _walk_yt_initial_data(yt_data, ch_out, seen_ch, desc_texts)
-                if len(ch_out) < 2:
-                    for d_txt in desc_texts:
-                        parsed = _parse_timestamps_from_text(d_txt)
-                        if len(parsed) > len(ch_out):
-                            ch_out = parsed
-                if len(ch_out) > len(chapters):
-                    chapters = _finalize_chapters(ch_out, duration)
-        except Exception as e:
-            print("Next meta warning:", e)
+
+def _meta_task_innertube_next(vid, use_proxy=True):
+    chapters, seen, desc_texts = [], set(), []
+    try:
+        api_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "IN"
+                }
+            },
+            "videoId": vid
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+        )
+        with urlopen_yt(req, timeout=7.0, use_proxy=use_proxy) as resp:
+            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
+            if len(chapters) < 2:
+                for d_txt in desc_texts:
+                    parsed = _parse_timestamps_from_text(d_txt)
+                    if len(parsed) > len(chapters):
+                        chapters = parsed
+                    if len(chapters) >= 2:
+                        break
+            return "", "", _finalize_chapters(chapters, 0), 0, bool(chapters or desc_texts)
+    except Exception as e:
+        print(f"Innertube next meta warning (proxy={use_proxy}):", e)
+        return "", "", [], 0, False
+
+
+def fetch_video_meta(vid, need_chapters=False):
+    cached = META_CACHE.get(vid, {})
+    title = cached.get("title", "")
+    author = cached.get("author", "")
+    chapters = cached.get("chapters", [])
+    duration = cached.get("duration", 0)
+    checked_full = cached.get("checked_full", False)
+
+    if is_invalid_yt_title(title):
+        title = ""
+
+    if title and (not need_chapters or checked_full or len(chapters) >= 2):
+        return title, author
+
+    tasks = [
+        (_meta_task_watch_html, (vid, False)),
+        (_meta_task_innertube_player, (vid, True)),
+    ]
+    if need_chapters:
+        tasks.append((_meta_task_innertube_next, (vid, False)))
+        tasks.append((_meta_task_innertube_next, (vid, True)))
+
+    got_full_meta = False
+    executor = ThreadPoolExecutor(max_workers=len(tasks))
+    futures = [executor.submit(fn, *args) for fn, args in tasks]
+    try:
+        for fut in as_completed(futures, timeout=7.5):
+            try:
+                t_res, a_res, ch_res, dur_res, full_res = fut.result()
+                if t_res and not title:
+                    title = t_res
+                if a_res and not author:
+                    author = a_res
+                if dur_res and not duration:
+                    duration = dur_res
+                if len(ch_res) > len(chapters):
+                    chapters = ch_res
+                if full_res:
+                    got_full_meta = True
+                if title and (not need_chapters or len(chapters) >= 2):
+                    break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        executor.shutdown(wait=False)
+
+    if chapters:
+        chapters = _finalize_chapters(chapters, duration)
 
     if not title:
         try:
@@ -623,7 +717,7 @@ def fetch_video_meta(vid, need_chapters=False):
             "author": author,
             "duration": duration,
             "chapters": chapters,
-            "checked_full": need_chapters or checked_full or (len(chapters) >= 2)
+            "checked_full": got_full_meta or checked_full or (len(chapters) >= 2)
         }
         if len(chapters) >= 2:
             _store_chapter_entries(vid, author, chapters)
@@ -738,7 +832,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. Deno JS Runtime + tv_samsung / visionos द्वारे जलद ऑडिओ लिंक काढणे ---
+# --- १. Deno JS Runtime + स्वतंत्र tv_samsung क्लायंटद्वारे जलद ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
@@ -754,7 +848,6 @@ def _pick_audio_from_ydl_info(info):
             continue
         acodec = (fmt.get("acodec") or "none").lower()
         vcodec = (fmt.get("vcodec") or "none").lower()
-        # फक्त स्टोरीबोर्ड इमेजेस (mhtml / sb0) वगळा
         ext = (fmt.get("ext") or "").lower()
         if ext == "mhtml" or (acodec == "none" and vcodec == "none"):
             continue
@@ -793,12 +886,16 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
     ck_path = ensure_cookie_file()
     js_runtimes, _, _ = detect_js_runtimes()
 
+    # एका वेळी फक्त एकच वेगवान क्लायंट (tv_samsung प्रथम) — तिन्ही एकत्र न तपासता वेळ वाचतो
     attempts = []
     if proxy and ck_path:
-        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung", "tv", "web_embedded"]))
+        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung"]))
+        attempts.append(("proxy_cookies_tv", proxy, ck_path, ["tv"]))
+        attempts.append(("proxy_cookies_web_embedded", proxy, ck_path, ["web_embedded"]))
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
     elif ck_path:
-        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung", "tv", "web_embedded"]))
+        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung"]))
+        attempts.append(("cookies_tv", None, ck_path, ["tv"]))
         attempts.append(("direct_visionos", None, None, ["visionos"]))
     elif proxy:
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
@@ -883,30 +980,34 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
         return "", True, "", {}
 
 
-# --- २. थेट ffmpeg द्वारे ऑडिओ व Jukebox Chapters स्ट्रीम करणे ---
+# --- २. अखंड Reconnect + अचूक Seek (-ss / -t) सह ffmpeg स्ट्रीमिंग ---
 def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end, abort_ev):
     proxy = get_proxy() if use_proxy else ""
     ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     is_hls = ("m3u8" in audio_url.lower()) or ("manifest" in audio_url.lower())
 
-    # १. थेट ffmpeg HTTP/HLS Seek (०.५-१ सेकंदात सुरू; Jukebox मधील सर्व १-९ गाण्यांसाठी जलद)
     if proxy.startswith("http://") or not proxy:
         cmd = [
             "ffmpeg", "-loglevel", "error",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "3",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "4xx,5xx",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "15000000",
             "-user_agent", ua,
         ]
         if proxy.startswith("http://"):
             cmd.extend(["-http_proxy", proxy])
-        if ch_end > ch_start:
-            cmd.extend(["-ss", str(ch_start), "-to", str(ch_end)])
-        elif ch_start > 0:
+        if ch_start > 0:
             cmd.extend(["-ss", str(ch_start)])
 
+        cmd.extend(["-i", audio_url])
+
+        if ch_end > ch_start:
+            cmd.extend(["-t", str(ch_end - ch_start)])
+
         cmd.extend([
-            "-i", audio_url,
             "-vn",
             "-ar", "44100",
             "-ac", "2",
@@ -921,7 +1022,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
         def stderr_watch():
             try:
                 err_txt = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                if err_txt and not abort_ev.is_set() and not LAST_LOG["real_audio_started"]:
+                if err_txt and not abort_ev.is_set():
                     LAST_LOG["error"] = f"ffmpeg: {err_txt[-180:]}"
             except Exception:
                 pass
@@ -937,7 +1038,6 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
 
         return ff_proc.stdout, cleanup_ff
 
-    # २. जर SOCKS प्रॉक्सी असेल आणि संपूर्ण गाणे असेल तर Python Proxy Pipe
     if not is_hls and ch_start == 0 and ch_end == 0:
         ff_cmd = [
             "ffmpeg", "-loglevel", "error",
@@ -953,7 +1053,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
                     audio_url,
                     headers={"User-Agent": ua, "Accept": "*/*"}
                 )
-                with urlopen_yt(req, timeout=10.0, use_proxy=use_proxy) as resp:
+                with urlopen_yt(req, timeout=12.0, use_proxy=use_proxy) as resp:
                     while not abort_ev.is_set():
                         data = resp.read(16384)
                         if not data:
@@ -980,11 +1080,10 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
 
         return ff_proc.stdout, cleanup_direct
 
-    # ३. बॅकअप yt-dlp पाइप (JS runtime सह)
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
     cookie_args = get_cookie_args() if "cookies" in tag else []
-    client_arg = "visionos" if "visionos" in tag else "tv_samsung,tv,web_embedded"
+    client_arg = "visionos" if "visionos" in tag else "tv_samsung"
     _, deno_p, node_p = detect_js_runtimes()
     js_args = ["--js-runtimes", f"deno:{deno_p}"] if deno_p else (["--js-runtimes", f"node:{node_p}"] if node_p else [])
 
@@ -1027,7 +1126,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_deno_tv_samsung_visionos",
+        "mode": "youtube_deno_fast_chapters",
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
         "node_path": node_p,
@@ -1053,7 +1152,14 @@ def yt_test():
     _, deno_p, node_p = detect_js_runtimes()
     ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
 
+    fetch_video_meta(vid, need_chapters=True)
+    chapters = META_CACHE.get(vid, {}).get("chapters", [])
+
     u, use_p, tag, _, err, attempt_logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
+    if u:
+        STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
+        _save_cache()
+
     return jsonify({
         "vid": vid,
         "yt_dlp_version": ydl_ver,
@@ -1061,6 +1167,8 @@ def yt_test():
         "node_path": node_p,
         "proxy_configured": bool(get_proxy()),
         "cookie_lines_valid": ck_count,
+        "chapters_found": len(chapters),
+        "extracted_songs": [c["title"] for c in chapters[:15]],
         "audio_url_found": bool(u),
         "winner_client": tag,
         "used_proxy": use_p,
@@ -1192,6 +1300,9 @@ def build_single_video_items(vid):
     LAST_LOG["chapters_found"] = len(chapters)
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
+    # बॅकग्राउंडमध्ये पहिल्या गाण्याची ऑडिओ लिंक आधीच तयार सुरू करा
+    threading.Thread(target=resolve_youtube_audio_url_fast, args=(vid,), daemon=True).start()
+
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
         _save_cache()
@@ -1203,7 +1314,7 @@ def build_single_video_items(vid):
         "title": final_title,
         "author": author,
         "chapters": chapters,
-        "checked_full": True
+        "checked_full": META_CACHE.get(vid, {}).get("checked_full", False)
     }
     _save_cache()
     return [{"id": vid, "title": disp_title}]
@@ -1227,12 +1338,14 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
+            threading.Thread(target=resolve_youtube_audio_url_fast, args=(rss_items[0]["id"],), daemon=True).start()
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
+            threading.Thread(target=resolve_youtube_audio_url_fast, args=(it_items[0]["id"],), daemon=True).start()
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
@@ -1266,6 +1379,7 @@ def yt_search():
                     _save_cache()
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
+                    threading.Thread(target=resolve_youtube_audio_url_fast, args=(items[0]["id"],), daemon=True).start()
                     return jsonify(items[:max_items])
         except Exception as e:
             print("Inprocess search warning:", e)
