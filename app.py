@@ -712,7 +712,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. इन-मेमरी yt_dlp द्वारे सर्व फॉरमॅटमधून सर्वात हलका ऑडिओ स्ट्रीम निवडणे ---
+# --- १. इन-मेमरी yt_dlp द्वारे सर्वात वेगवान क्लायंट (web_safari / tv) मधून ऑडिओ लिंक काढणे ---
 def _pick_audio_url_from_ydl_info(info):
     if not isinstance(info, dict):
         return ""
@@ -736,7 +736,6 @@ def _pick_audio_url_from_ydl_info(info):
         elif acodec != "none":
             combined_with_audio.append((tbr, u))
 
-    # १. ऑडिओ-ओन्ली स्ट्रीम असल्यास मध्यम बिटरेट (48-160 kbps) निवडा
     if audio_only:
         audio_only.sort(key=lambda x: x[0])
         for tbr, u in audio_only:
@@ -744,7 +743,6 @@ def _pick_audio_url_from_ydl_info(info):
                 return u
         return audio_only[0][1]
 
-    # २. जर tv क्लायंटने एकत्रित (Audio+Video) स्ट्रीम दिले असतील तर सर्वात हलका (कमी डेटा) स्ट्रीम निवडा
     if combined_with_audio:
         combined_with_audio.sort(key=lambda x: x[0])
         return combined_with_audio[0][1]
@@ -766,12 +764,14 @@ def _fetch_inprocess_ytdlp_audio(vid):
     proxy = get_proxy()
     ck_path = ensure_cookie_file()
 
-    # आधी यशस्वी ठरलेला client सर्वप्रथम वापरा
+    # web_safari हे HLS ऑडिओ देते जे जड JS n-सिग्नेचर डिक्रिप्शन टाळून २-४ सेकंदांत उघडते
     attempts = []
     if proxy and ck_path:
-        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv"]))
         attempts.append(("ydl_proxy_cookies_safari", proxy, ck_path, ["web_safari"]))
+        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv"]))
+        attempts.append(("ydl_proxy_cookies_mweb", proxy, ck_path, ["mweb"]))
     elif ck_path:
+        attempts.append(("ydl_cookies_safari", None, ck_path, ["web_safari"]))
         attempts.append(("ydl_cookies_tv", None, ck_path, ["tv"]))
 
     if proxy:
@@ -780,14 +780,20 @@ def _fetch_inprocess_ytdlp_audio(vid):
 
     errs = []
     for tag, prx, ck, clients in attempts:
+        LAST_LOG["source_used"] = f"trying:{tag}"
         opts = {
-            "format": "bestaudio*/best*/best",
+            "format": "bestaudio[acodec^=mp4a]/bestaudio*/best*/best",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "nocheckcertificate": True,
             "socket_timeout": 8,
-            "extractor_args": {"youtube": {"player_client": clients}},
+            "extractor_args": {
+                "youtube": {
+                    "player_client": clients,
+                    "player_skip": ["webpage", "configs"]
+                }
+            },
         }
         if prx:
             opts["proxy"] = prx
@@ -830,101 +836,135 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
         return "", True, ""
 
 
-# --- २. थेट Python Proxy किंवा yt-dlp पाइपद्वारे ऑडिओ चंक्स ffmpeg ला पाठवणे ---
+# --- २. थेट ffmpeg द्वारे ऑडिओ व Jukebox Chapters स्ट्रीम करणे (दुसरा yt-dlp प्रोसेस न चालवता) ---
 def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abort_ev):
+    proxy = get_proxy() if use_proxy else ""
     is_hls = ("m3u8" in audio_url.lower()) or ("manifest" in audio_url.lower())
 
-    # जर HLS (m3u8) स्ट्रीम असेल किंवा Jukebox मधील मधले गाणे (ch_start > 0) असेल तर yt-dlp पाइप वापरा
-    if is_hls or ch_start > 0 or ch_end > 0:
-        sec_args = []
-        if ch_end > ch_start:
-            sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"]
-        elif ch_start > 0:
-            sec_args = ["--download-sections", f"*{ch_start}-inf"]
-
-        proxy_args = get_proxy_args() if use_proxy else []
-        cookie_args = get_cookie_args() if "cookies" in tag else []
-        client_name = "web_safari" if "safari" in tag else ("android_vr" if "android_vr" in tag else "tv")
-
-        yt_cmd = [
-            *get_ytdlp_cmd(),
-            "--force-ipv4",
-            "--no-progress",
-            "--no-playlist",
-            "--no-warnings",
-            "--no-check-certificates",
-            "--extractor-args", f"youtube:player_client={client_name}",
-            *proxy_args,
-            *cookie_args,
-            "-f", "bestaudio*/best*/best",
-            *sec_args,
-            "-o", "-",
-            f"https://www.youtube.com/watch?v={vid}"
+    # १. थेट ffmpeg HTTP/HLS Seek (०.५ सेकंदांत सुरू — Jukebox मधील सर्व १-९ गाण्यांसाठी अत्यंत वेगवान)
+    if proxy.startswith("http://") or not proxy:
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "3",
+            "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         ]
+        if proxy.startswith("http://"):
+            cmd.extend(["-http_proxy", proxy])
+        if ch_end > ch_start:
+            cmd.extend(["-ss", str(ch_start), "-to", str(ch_end)])
+        elif ch_start > 0:
+            cmd.extend(["-ss", str(ch_start)])
+
+        cmd.extend([
+            "-i", audio_url,
+            "-vn",
+            "-ar", "44100",
+            "-ac", "2",
+            "-b:a", "64k",
+            "-write_xing", "0",
+            "-id3v2_version", "0",
+            "-f", "mp3",
+            "pipe:1"
+        ])
+        ff_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def stderr_watch():
+            try:
+                err_txt = ff_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                if err_txt and not abort_ev.is_set() and not LAST_LOG["real_audio_started"]:
+                    LAST_LOG["error"] = f"ffmpeg: {err_txt[-180:]}"
+            except Exception:
+                pass
+
+        threading.Thread(target=stderr_watch, daemon=True).start()
+
+        def cleanup_ff():
+            try:
+                ff_proc.kill()
+                ff_proc.wait(timeout=1)
+            except Exception:
+                pass
+
+        return ff_proc.stdout, cleanup_ff
+
+    # २. जर SOCKS प्रॉक्सी असेल आणि संपूर्ण गाणे (ch_start == 0) असेल तर Python Proxy Pipe वापरा
+    if not is_hls and ch_start == 0 and ch_end == 0:
         ff_cmd = [
             "ffmpeg", "-loglevel", "error",
             "-probesize", "32768", "-analyzeduration", "500000", "-fflags", "+nobuffer",
             "-i", "pipe:0", "-vn", "-ar", "44100", "-ac", "2", "-b:a", "64k",
             "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "pipe:1"
         ]
-        yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ff_proc = subprocess.Popen(ff_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        yt_proc.stdout.close()
+        ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-        def cleanup_pipe():
-            for p in (ff_proc, yt_proc):
+        def feed_ffmpeg():
+            try:
+                req = urllib.request.Request(
+                    audio_url,
+                    headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
+                )
+                with urlopen_yt(req, timeout=10.0, use_proxy=use_proxy) as resp:
+                    while not abort_ev.is_set():
+                        data = resp.read(16384)
+                        if not data:
+                            break
+                        ff_proc.stdin.write(data)
+                        ff_proc.stdin.flush()
+            except Exception as e:
+                if not abort_ev.is_set():
+                    LAST_LOG["error"] = f"Stream feed error: {str(e)[:150]}"
+            finally:
                 try:
-                    p.kill()
-                    p.wait(timeout=1)
+                    ff_proc.stdin.close()
                 except Exception:
                     pass
 
-        return ff_proc.stdout, cleanup_pipe
+        threading.Thread(target=feed_ffmpeg, daemon=True).start()
 
-    # थेट videoplayback URL साठी: Python Proxy -> ffmpeg थेट पाईप (१ सेकंदात ऑडिओ सुरू)
+        def cleanup_direct():
+            try:
+                ff_proc.kill()
+                ff_proc.wait(timeout=1)
+            except Exception:
+                pass
+
+        return ff_proc.stdout, cleanup_direct
+
+    # ३. बॅकअप yt-dlp पाइप
+    sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
+    proxy_args = get_proxy_args() if use_proxy else []
+    cookie_args = get_cookie_args() if "cookies" in tag else []
+    client_name = "web_safari" if "safari" in tag else ("android_vr" if "android_vr" in tag else "tv")
+
+    yt_cmd = [
+        *get_ytdlp_cmd(),
+        "--force-ipv4", "--no-progress", "--no-playlist", "--no-warnings", "--no-check-certificates",
+        "--extractor-args", f"youtube:player_client={client_name}",
+        *proxy_args, *cookie_args,
+        "-f", "bestaudio*/best*/best", *sec_args,
+        "-o", "-", f"https://www.youtube.com/watch?v={vid}"
+    ]
     ff_cmd = [
         "ffmpeg", "-loglevel", "error",
         "-probesize", "32768", "-analyzeduration", "500000", "-fflags", "+nobuffer",
         "-i", "pipe:0", "-vn", "-ar", "44100", "-ac", "2", "-b:a", "64k",
         "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "pipe:1"
     ]
-    ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ff_proc = subprocess.Popen(ff_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    yt_proc.stdout.close()
 
-    def feed_ffmpeg():
-        try:
-            req = urllib.request.Request(
-                audio_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Accept": "*/*"
-                }
-            )
-            with urlopen_yt(req, timeout=10.0, use_proxy=use_proxy) as resp:
-                while not abort_ev.is_set():
-                    data = resp.read(16384)
-                    if not data:
-                        break
-                    ff_proc.stdin.write(data)
-                    ff_proc.stdin.flush()
-        except Exception as e:
-            if not abort_ev.is_set():
-                LAST_LOG["error"] = f"Stream feed error: {str(e)[:150]}"
-        finally:
+    def cleanup_pipe():
+        for p in (ff_proc, yt_proc):
             try:
-                ff_proc.stdin.close()
+                p.kill()
+                p.wait(timeout=1)
             except Exception:
                 pass
 
-    threading.Thread(target=feed_ffmpeg, daemon=True).start()
-
-    def cleanup_direct():
-        try:
-            ff_proc.kill()
-            ff_proc.wait(timeout=1)
-        except Exception:
-            pass
-
-    return ff_proc.stdout, cleanup_direct
+    return ff_proc.stdout, cleanup_pipe
 
 
 # --- वेब रूट्स ---
@@ -934,7 +974,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_cookies_priority",
+        "mode": "youtube_safari_tv_fast_seek",
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
@@ -1066,6 +1106,9 @@ def build_single_video_items(vid):
     LAST_LOG["chapters_found"] = len(chapters)
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
+    # पहिली ऑडिओ लिंक बॅकग्राउंडमध्ये तयार ठेवा जेणेकरून गाणे त्वरित सुरू होईल
+    threading.Thread(target=resolve_youtube_audio_url_fast, args=(vid,), daemon=True).start()
+
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
         _save_cache()
@@ -1101,12 +1144,14 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
+            threading.Thread(target=resolve_youtube_audio_url_fast, args=(rss_items[0]["id"],), daemon=True).start()
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
+            threading.Thread(target=resolve_youtube_audio_url_fast, args=(it_items[0]["id"],), daemon=True).start()
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
@@ -1140,6 +1185,7 @@ def yt_search():
                     _save_cache()
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
+                    threading.Thread(target=resolve_youtube_audio_url_fast, args=(items[0]["id"],), daemon=True).start()
                     return jsonify(items[:max_items])
         except Exception as e:
             print("Inprocess search warning:", e)
@@ -1208,9 +1254,17 @@ def yt_stream():
 
     out_q = queue.Queue(maxsize=64)
     abort_ev = threading.Event()
+    t0 = time.time()
+
+    def time_ticker():
+        while not abort_ev.is_set() and not LAST_LOG["real_audio_started"]:
+            if LAST_LOG["vid"] == raw_id:
+                LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
+            time.sleep(0.5)
+
+    threading.Thread(target=time_ticker, daemon=True).start()
 
     def resolver_worker():
-        t0 = time.time()
         try:
             if is_chapter and not raw_title:
                 LAST_LOG["status"] = "chapter_not_found"
@@ -1274,7 +1328,7 @@ def yt_stream():
                         break
                     yield chunk
                 except queue.Empty:
-                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 8:
+                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 20:
                         keepalive_count += 1
                         yield VALID_SILENT_MP3
         finally:
