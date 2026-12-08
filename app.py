@@ -213,6 +213,15 @@ def get_proxy():
     return os.environ.get("YT_PROXY", "").strip()
 
 
+def get_proxy_scheme():
+    p = get_proxy()
+    if not p:
+        return "none"
+    if "://" in p:
+        return p.split("://", 1)[0].lower()
+    return "http"
+
+
 def get_proxy_args():
     proxy = get_proxy()
     return ["--proxy", proxy] if proxy else []
@@ -848,7 +857,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. Deno JS Runtime + tv_samsung क्लायंटद्वारे ऑडिओ लिंक काढणे ---
+# --- १. Deno JS Runtime + Zero-Hang (retries: 0) द्वारे ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
@@ -904,18 +913,15 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
 
     attempts = []
     if proxy and ck_path:
-        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung"]))
-        attempts.append(("proxy_cookies_tv", proxy, ck_path, ["tv"]))
+        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung", "tv"]))
         attempts.append(("proxy_cookies_web_embedded", proxy, ck_path, ["web_embedded"]))
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
     elif ck_path:
-        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung"]))
-        attempts.append(("cookies_tv", None, ck_path, ["tv"]))
-        attempts.append(("direct_visionos", None, None, ["visionos"]))
+        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung", "tv"]))
+        attempts.append(("cookies_web_embedded", None, ck_path, ["web_embedded"]))
     elif proxy:
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
-
-    if not any(a[0] == "direct_visionos" for a in attempts):
+    else:
         attempts.append(("direct_visionos", None, None, ["visionos"]))
 
     errs = []
@@ -932,7 +938,11 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
             "no_warnings": True,
             "noplaylist": True,
             "nocheckcertificate": True,
-            "socket_timeout": 8,
+            "socket_timeout": 6,
+            "retries": 0,
+            "extractor_retries": 0,
+            "fragment_retries": 0,
+            "file_access_retries": 0,
             "extractor_args": {
                 "youtube": {
                     "player_client": clients
@@ -963,6 +973,9 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
             errs.append(f"[{tag}] {err_msg}")
             attempt_logs.append({"client": tag, "ok": False, "sec": elapsed, "error": err_msg})
 
+        if update_last_log:
+            LAST_LOG["error"] = " | ".join(errs)
+
     return "", True, "", {}, " | ".join(errs), attempt_logs
 
 
@@ -973,7 +986,13 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
         if cached and cached.get("url") and (now - cached.get("ts", 0) < 7200):
             return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
 
-    with RESOLVE_LOCK:
+    acquired = RESOLVE_LOCK.acquire(timeout=22.0)
+    if not acquired:
+        if update_last_log:
+            LAST_LOG["error"] = "resolver busy timeout (22s)"
+        return "", True, "", {}
+
+    try:
         if not force_refresh:
             cached = STREAM_URL_CACHE.get(vid)
             if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
@@ -994,12 +1013,14 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
         if update_last_log:
             LAST_LOG["error"] = err
         return "", True, "", {}
+    finally:
+        RESOLVE_LOCK.release()
 
 
-# --- चालू गाणे सुरू होताच पुढच्या गाण्याची लिंक बॅकग्राउंडमध्ये तयार ठेवणे ---
+# --- फक्त वेगळ्या व्हिडिओच्या प्लेलिस्टसाठी गाणे सुरू झाल्यावर पुढील गाणे प्री-फेच करणे ---
 def _schedule_prefetch_next(current_id):
     def _worker():
-        time.sleep(4.0)
+        time.sleep(6.0)
         try:
             if current_id not in LAST_QUEUE:
                 return
@@ -1012,6 +1033,9 @@ def _schedule_prefetch_next(current_id):
             next_base = next_id.split("__ch__")[0] if "__ch__" in next_id else next_id
             if next_base == curr_base:
                 LAST_LOG["prefetched_next"] = f"same_video_cached:{next_base}"
+                return
+            if next_base in STREAM_URL_CACHE and (time.time() - STREAM_URL_CACHE[next_base].get("ts", 0) < 7200):
+                LAST_LOG["prefetched_next"] = f"already_cached:{next_base}"
                 return
             LAST_LOG["prefetched_next"] = f"fetching:{next_base}"
             u, _, _, _ = resolve_youtube_audio_url_fast(next_base, force_refresh=False, update_last_log=False)
@@ -1128,13 +1152,14 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
     cookie_args = get_cookie_args() if "cookies" in tag else []
-    client_arg = "visionos" if "visionos" in tag else "tv_samsung"
+    client_arg = "visionos" if "visionos" in tag else "tv_samsung,tv"
     _, deno_p, node_p = detect_js_runtimes()
     js_args = ["--js-runtimes", f"deno:{deno_p}"] if deno_p else (["--js-runtimes", f"node:{node_p}"] if node_p else [])
 
     yt_cmd = [
         *get_ytdlp_cmd(),
         "--force-ipv4", "--no-progress", "--no-playlist", "--no-warnings", "--no-check-certificates",
+        "--retries", "0", "--extractor-retries", "0",
         *js_args,
         "--extractor-args", f"youtube:player_client={client_arg}",
         *proxy_args, *cookie_args,
@@ -1171,13 +1196,14 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_deno_prefetch_fast_eof",
+        "mode": "youtube_deno_zero_hang",
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
         "node_path": node_p,
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
+        "proxy_scheme": get_proxy_scheme(),
         "cookies_configured": ck_count > 0,
         "cookie_lines_valid": ck_count,
         "cached_tracks": len(META_CACHE),
@@ -1201,9 +1227,15 @@ def yt_test():
     fetch_video_meta(vid, need_chapters=True)
     chapters = META_CACHE.get(vid, {}).get("chapters", [])
 
-    u, use_p, tag, _, err, attempt_logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
+    u, use_p, tag, hdrs, err, attempt_logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
     if u:
-        STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
+        STREAM_URL_CACHE[vid] = {
+            "url": u,
+            "use_proxy": use_p,
+            "tag": tag,
+            "headers": {"User-Agent": hdrs.get("User-Agent", "")} if isinstance(hdrs, dict) else {},
+            "ts": time.time()
+        }
         _save_cache()
 
     return jsonify({
@@ -1212,6 +1244,7 @@ def yt_test():
         "deno_path": deno_p,
         "node_path": node_p,
         "proxy_configured": bool(get_proxy()),
+        "proxy_scheme": get_proxy_scheme(),
         "cookie_lines_valid": ck_count,
         "chapters_found": len(chapters),
         "extracted_songs": [c["title"] for c in chapters[:15]],
@@ -1340,18 +1373,11 @@ def yt_last_log():
     return jsonify(LAST_LOG)
 
 
-def _update_queue_and_prefetch_first(items):
+def _save_queue_only(items):
     if not items:
         return
     LAST_QUEUE[:] = [it["id"] for it in items]
     _save_cache()
-    first_id = items[0]["id"]
-    first_base = first_id.split("__ch__")[0] if "__ch__" in first_id else first_id
-    threading.Thread(
-        target=resolve_youtube_audio_url_fast,
-        args=(first_base, False, False),
-        daemon=True
-    ).start()
 
 
 def build_single_video_items(vid):
@@ -1362,7 +1388,7 @@ def build_single_video_items(vid):
 
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
-        _update_queue_and_prefetch_first(items)
+        _save_queue_only(items)
         return items
 
     final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid})"
@@ -1374,7 +1400,7 @@ def build_single_video_items(vid):
         "checked_full": META_CACHE.get(vid, {}).get("checked_full", False)
     }
     items = [{"id": vid, "title": disp_title}]
-    _update_queue_and_prefetch_first(items)
+    _save_queue_only(items)
     return items
 
 
@@ -1396,14 +1422,14 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
-            _update_queue_and_prefetch_first(rss_items)
+            _save_queue_only(rss_items)
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
-            _update_queue_and_prefetch_first(it_items)
+            _save_queue_only(it_items)
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
@@ -1415,6 +1441,7 @@ def yt_search():
                 "extract_flat": True,
                 "quiet": True,
                 "no_warnings": True,
+                "retries": 0,
                 "playlistend": max_items,
             }
             if get_proxy():
@@ -1436,7 +1463,7 @@ def yt_search():
                 if items:
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
-                    _update_queue_and_prefetch_first(items[:max_items])
+                    _save_queue_only(items[:max_items])
                     return jsonify(items[:max_items])
         except Exception as e:
             print("Inprocess search warning:", e)
@@ -1513,10 +1540,11 @@ def yt_stream():
 
     out_q = queue.Queue(maxsize=64)
     abort_ev = threading.Event()
+    done_ev = threading.Event()
     t0 = time.time()
 
     def time_ticker():
-        while not abort_ev.is_set() and not LAST_LOG["real_audio_started"]:
+        while not abort_ev.is_set() and not done_ev.is_set() and not LAST_LOG["real_audio_started"]:
             if LAST_LOG["vid"] == raw_id:
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
             time.sleep(0.5)
@@ -1558,7 +1586,6 @@ def yt_stream():
                         LAST_LOG["real_bytes_sent"] += len(first_chunk)
                         out_q.put(first_chunk)
 
-                        # चालू गाणे सुरू होताच पुढच्या गाण्याची ऑडिओ लिंक बॅकग्राउंडमध्ये तयार करा
                         _schedule_prefetch_next(raw_id)
 
                         while not abort_ev.is_set():
@@ -1580,6 +1607,7 @@ def yt_stream():
             LAST_LOG["status"] = "server_exception"
             LAST_LOG["error"] = f"{e} | {traceback.format_exc()[-250:]}"
         finally:
+            done_ev.set()
             out_q.put(None)
 
     threading.Thread(target=resolver_worker, daemon=True).start()
@@ -1597,9 +1625,12 @@ def yt_stream():
                         break
                     yield chunk
                 except queue.Empty:
-                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 20:
+                    if not LAST_LOG["real_audio_started"]:
+                        if keepalive_count >= 24:
+                            break
                         keepalive_count += 1
-                        yield VALID_SILENT_MP3
+                        if VALID_SILENT_MP3:
+                            yield VALID_SILENT_MP3
         finally:
             abort_ev.set()
 
