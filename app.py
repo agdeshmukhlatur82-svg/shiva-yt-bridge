@@ -63,13 +63,13 @@ def build_valid_silent_mp3():
         cmd = [
             "ffmpeg", "-loglevel", "error",
             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-t", "0.5",
+            "-t", "0.1",
             "-ar", "44100", "-ac", "2", "-b:a", "64k",
             "-write_xing", "0", "-id3v2_version", "0",
             "-f", "mp3", "pipe:1"
         ]
         res = subprocess.run(cmd, capture_output=True, timeout=8)
-        if res.returncode == 0 and len(res.stdout) > 300:
+        if res.returncode == 0 and len(res.stdout) > 100:
             return res.stdout
     except Exception as e:
         print("Silent MP3 gen warning:", e)
@@ -204,7 +204,7 @@ def phonetic_norm(word):
     return w
 
 
-# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि अचूक जुळणी शोध ---
+# --- JioSaavn इनबिल्ट DES-ECB डिक्रिप्शन आणि काटेकोर जुळणी शोध ---
 _DES_IP = [
     58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4,
     62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8,
@@ -309,42 +309,58 @@ _STOPWORDS = {
     "song", "songs", "marathi", "hindi", "video", "audio", "official", "full",
     "lyrical", "lyrics", "hd", "4k", "status", "from", "the", "a", "an", "of",
     "and", "in", "on", "to", "by", "with", "new", "old", "hit", "hits", "superhit",
-    "ft", "feat", "title", "track", "movie", "film", "album", "zee", "saregama"
+    "ft", "feat", "title", "track", "movie", "film", "album", "zee", "saregama",
+    "duet", "duets", "special", "part", "vol", "episode", "best", "top", "evergreen"
+}
+
+# पडताळणीसाठी सामान्य हिंदी/मराठी प्रत्यय (ज्यामुळे भलते गाणे जुळू नये)
+_WEAK_FILLERS = {
+    "ka", "ki", "ke", "ko", "se", "me", "mein", "pe", "par", "hai", "hain", "ho", "hoon",
+    "tha", "thi", "the", "na", "ne", "ni", "re", "ri", "o", "aa", "ye", "wo", "jo", "so",
+    "tu", "tum", "hum", "main", "mera", "meri", "mere", "tera", "teri", "tere",
+    "dil", "pyar", "pyaar", "ishq", "mohabbat", "zindagi", "jaana", "jana", "sanam"
 }
 
 
-def extract_keywords(text):
+def extract_keywords(text, strict_distinctive=False):
     clean = re.sub(r"[^\w\s\u0900-\u097F]", " ", (text or "").lower())
-    return [w for w in clean.split() if len(w) > 1 and w not in _STOPWORDS]
+    words = [w for w in clean.split() if len(w) > 1 and w not in _STOPWORDS]
+    if strict_distinctive:
+        distinct = [w for w in words if phonetic_norm(w) not in _WEAK_FILLERS]
+        return distinct if distinct else words
+    return words
 
 
 def _single_lang_score(q_text, t_low, e_low):
-    q_words = extract_keywords(q_text)
-    if not q_words:
+    q_all = extract_keywords(q_text, strict_distinctive=False)
+    q_distinct = extract_keywords(q_text, strict_distinctive=True)
+    if not q_all or not q_distinct:
         return 0
 
-    t_words = extract_keywords(t_low)
-    e_words = extract_keywords(e_low)
+    t_words = extract_keywords(t_low, strict_distinctive=False)
+    e_words = extract_keywords(e_low, strict_distinctive=False)
     t_phon = {phonetic_norm(w) for w in t_words}
     all_phon = t_phon | {phonetic_norm(w) for w in e_words}
 
-    q_phon = [phonetic_norm(w) for w in q_words]
-    title_hits = sum(1 for pw in q_phon if pw in t_phon)
-    any_hits = sum(1 for pw in q_phon if pw in all_phon)
+    q_dist_phon = [phonetic_norm(w) for w in q_distinct]
+    q_all_phon = [phonetic_norm(w) for w in q_all]
 
-    if title_hits == 0:
+    dist_title_hits = sum(1 for pw in q_dist_phon if pw in t_phon)
+    all_title_hits = sum(1 for pw in q_all_phon if pw in t_phon)
+    any_hits = sum(1 for pw in q_all_phon if pw in all_phon)
+
+    # मूळ विशिष्ट शब्दांपैकी किमान ७५% शब्द उमेदवार गाण्याच्या शीर्षकात जुळलेच पाहिजेत
+    if dist_title_hits == 0:
+        return 0
+    if (dist_title_hits / len(q_dist_phon)) < 0.75:
         return 0
 
-    ratio = (title_hits * 1.0 + (any_hits - title_hits) * 0.3) / len(q_phon)
-    if ratio < 0.55:
+    if len(q_all_phon) == 1 and len(t_phon) > 3:
         return 0
 
-    if len(q_phon) == 1 and len(t_phon) > 3:
-        return 0
-
-    core_hits = sum(1 for pw in q_phon[:3] if pw in t_phon)
-    score = int(ratio * 100) + (core_hits * 15)
-    if len(q_words) >= 2 and " ".join(q_words[:2]) in t_low:
+    ratio = (all_title_hits * 1.0 + (any_hits - all_title_hits) * 0.25) / len(q_all_phon)
+    score = int(ratio * 100) + (dist_title_hits * 15)
+    if len(q_all) >= 2 and " ".join(q_all[:2]) in t_low:
         score += 25
     return score
 
@@ -363,7 +379,7 @@ def score_track_match(query, cand_title, cand_extra=""):
 
     for bad in ("remix", "lofi", "lo-fi", "slowed", "reverb", "8d", "karaoke", "ringtone", "instrumental", "cover"):
         if bad in t_low and bad not in query.lower():
-            score -= 40
+            score -= 45
 
     if "jhankar" in t_low and "jhankar" not in query.lower():
         score -= 15
@@ -384,7 +400,7 @@ def _query_saavn_api(search_term):
             api_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             return data.get("results") or []
     except Exception as e:
@@ -425,10 +441,10 @@ def search_jiosaavn_track(query):
                     best_score = sc
                     best_url = dec
                     best_title = cand_title
-        if best_score >= 85:
+        if best_score >= 90:
             break
 
-    if best_score >= 55 and best_url:
+    if best_score >= 70 and best_url:
         return best_url, best_title
     return "", ""
 
@@ -446,7 +462,7 @@ def search_soundcloud_best(query):
         f"scsearch5:{search_term}"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6.0)
         if res.returncode != 0 or not res.stdout.strip():
             return "", ""
         data = json.loads(res.stdout)
@@ -473,7 +489,7 @@ def search_soundcloud_best(query):
                 best_url = cand_url
                 best_title = cand_title
 
-        if best_score >= 55 and best_url:
+        if best_score >= 70 and best_url:
             return best_url, best_title
     except Exception as e:
         print("SoundCloud search error:", e)
@@ -574,18 +590,15 @@ def _parse_timestamps_from_text(desc_text):
         if not ln:
             continue
 
-        # नमुना ०: 00:00 - 03:45 गाण्याचे नाव
         m0 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*[\-\–\—to]+\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
             ln,
             flags=re.I
         )
-        # नमुना १: 00:00 गाण्याचे नाव किंवा 1. 00:00 - गाण्याचे नाव
         m1 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
             ln
         )
-        # नमुना २: 1. गाण्याचे नाव - 00:00 किंवा गाण्याचे नाव (00:00)
         m2 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*$',
             ln
@@ -614,7 +627,6 @@ def _parse_timestamps_from_text(desc_text):
                     item["end"] = end_s
                 chapters.append(item)
 
-    # नमुना ३: वर्णनात टाइमस्टॅम्प नसतील पण "Song : गाण्याचे नाव" असे अनेक भाग असतील
     if len(chapters) < 2:
         song_tags = []
         seen_tags = set()
@@ -629,7 +641,6 @@ def _parse_timestamps_from_text(desc_text):
         if len(song_tags) >= 2:
             chapters = song_tags
 
-    # नमुना ४: क्रमांकित यादी (1. गाणे, 2. गाणे...)
     if len(chapters) < 2:
         numbered = []
         seen_num = set()
@@ -712,7 +723,7 @@ def _task_watch_html(vid):
                 "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
             }
         )
-        with urlopen_yt(req, timeout=6.0) as resp:
+        with urlopen_yt(req, timeout=5.5) as resp:
             page_html = resp.read().decode("utf-8", errors="ignore")
 
             for var_pat in (
@@ -784,7 +795,7 @@ def _task_innertube_player(vid):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urlopen_yt(req, timeout=6.0) as resp:
+        with urlopen_yt(req, timeout=5.5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             vd = data.get("videoDetails") or {}
             t = html.unescape(vd.get("title") or "").strip()
@@ -820,7 +831,7 @@ def _task_innertube_next(vid):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urlopen_yt(req, timeout=6.0) as resp:
+        with urlopen_yt(req, timeout=5.5) as resp:
             yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
             if len(chapters) < 2:
@@ -849,7 +860,7 @@ def _task_ytdlp_meta(vid):
             *get_proxy_args(),
             f"https://www.youtube.com/watch?v={vid}"
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=9.0)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
         if res.returncode == 0 and res.stdout.strip():
             info = json.loads(res.stdout)
             cand = (info.get("title") or "").strip()
@@ -909,7 +920,7 @@ def fetch_video_meta(vid, need_chapters=False):
     if need_chapters:
         tasks.extend([_task_innertube_next, _task_ytdlp_meta])
 
-    wait_budget = 9.5 if need_chapters else 5.5
+    wait_budget = 8.5 if need_chapters else 5.0
     executor = ThreadPoolExecutor(max_workers=len(tasks))
     futures = [executor.submit(fn, vid) for fn in tasks]
     try:
@@ -1059,7 +1070,7 @@ def clean_search_title(title):
     generic_seg_pattern = re.compile(
         r"(\b\d{2,4}'?s\b|vintage|retro|golden|evergreen|classic|melodies|best\s+of|top\s+\d+|"
         r"vol\.?\s*\d+|part\s*\d+|marathi\s*songs?|hindi\s*songs?|old\s*songs?|nonstop|superhit|"
-        r"saregama|everest|t-series|rajshri|tips|ultra|shemaroo|venus|"
+        r"duets?\b|saregama|everest|t-series|rajshri|tips|ultra|shemaroo|venus|"
         r"चित्रपट\s*गीते|भावगीते|जुनी\s*गाणी|सदाबहार|भक्तिगीते|अभंगवाणी|लोकगीते)",
         flags=re.I
     )
@@ -1545,7 +1556,7 @@ def yt_stream():
         all_errors = []
 
         yt_args = [
-            "--extractor-args", "youtube:player_client=mweb,web_embedded,tv_simply,android_vr",
+            "--extractor-args", "youtube:player_client=tv_simply,web_embedded,mweb",
             *get_proxy_args(),
             "-f", "bestaudio/best",
         ]
@@ -1556,12 +1567,16 @@ def yt_stream():
         stages = []
         search_q = clean_title or clean_search_title(orig_query)
 
+        # १. JioSaavn वर काटेकोर गाणे जुळल्यास ०.७ सेकंदांत सुरू करा
         if search_q:
-            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 6.0))
+            stages.append(("jiosaavn_exact", "jiosaavn", search_q, 4.5))
 
-        stages.append(("youtube_direct", "ytdlp", yt_args, 6.5))
+        # २. JioSaavn वर न जुळल्यास (उदा. ज्यूकबॉक्स) प्रॉक्सीद्वारे थेट YouTube वाजवा
+        stages.append(("youtube_direct", "ytdlp", yt_args, 9.5))
+
+        # ३. शेवटचा पर्याय: SoundCloud काटेकोर जुळणी
         if search_q:
-            stages.append(("soundcloud_exact", "soundcloud", search_q, 7.5))
+            stages.append(("soundcloud_exact", "soundcloud", search_q, 6.5))
 
         try:
             for stage_name, mode, arg_data, max_wait in stages:
@@ -1573,14 +1588,14 @@ def yt_stream():
                 if mode == "jiosaavn":
                     saavn_url, matched_name = search_jiosaavn_track(arg_data)
                     if not saavn_url:
-                        all_errors.append(f"[{stage_name}] no close match for '{arg_data}'")
+                        all_errors.append(f"[{stage_name}] no strict match for '{arg_data}'")
                         continue
                     LAST_LOG["matched_title"] = matched_name
                     q, err_lines, cleanup = launch_direct_url_pipeline(saavn_url)
                 elif mode == "soundcloud":
                     sc_url, matched_name = search_soundcloud_best(arg_data)
                     if not sc_url:
-                        all_errors.append(f"[{stage_name}] no close match for '{arg_data}'")
+                        all_errors.append(f"[{stage_name}] no strict match for '{arg_data}'")
                         continue
                     LAST_LOG["matched_title"] = matched_name
                     q, err_lines, cleanup = launch_audio_pipeline(["-f", "bestaudio/best", sc_url])
@@ -1637,18 +1652,20 @@ def yt_stream():
     threading.Thread(target=resolver_worker, daemon=True).start()
 
     def generate():
+        keepalive_count = 0
         try:
             if VALID_SILENT_MP3:
-                yield VALID_SILENT_MP3 * 2
+                yield VALID_SILENT_MP3
 
             while True:
                 try:
-                    chunk = out_q.get(timeout=0.45)
+                    chunk = out_q.get(timeout=0.85)
                     if chunk is None:
                         break
                     yield chunk
                 except queue.Empty:
-                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3:
+                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 14:
+                        keepalive_count += 1
                         yield VALID_SILENT_MP3
         finally:
             abort_ev.set()
