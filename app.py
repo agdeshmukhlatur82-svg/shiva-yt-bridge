@@ -508,7 +508,6 @@ def fetch_video_meta(vid, need_chapters=False):
     if title and (not need_chapters or checked_full or len(chapters) >= 2):
         return title, author
 
-    # जलद Innertube Player API द्वारे शीर्षक, लांबी व वर्णन एकाच विनंतीत मिळवा
     try:
         api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         body = json.dumps({
@@ -530,7 +529,7 @@ def fetch_video_meta(vid, need_chapters=False):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urlopen_yt(req, timeout=5.0) as resp:
+        with urlopen_yt(req, timeout=4.5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             vd = data.get("videoDetails") or {}
             t_cand = html.unescape(vd.get("title") or "").strip()
@@ -565,7 +564,7 @@ def fetch_video_meta(vid, need_chapters=False):
                 data=body,
                 headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
             )
-            with urlopen_yt(req, timeout=5.0) as resp:
+            with urlopen_yt(req, timeout=4.5) as resp:
                 yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 ch_out, seen_ch, desc_texts = [], set(), []
                 _walk_yt_initial_data(yt_data, ch_out, seen_ch, desc_texts)
@@ -583,7 +582,7 @@ def fetch_video_meta(vid, need_chapters=False):
         try:
             oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
             req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 cand = html.unescape(data.get("title", "")).strip()
                 if not is_invalid_yt_title(cand):
@@ -713,107 +712,49 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. ०.५ सेकंदांत शुद्ध Python Innertube API द्वारे ऑडिओ लिंक मिळवणे ---
-def _fetch_innertube_direct_audio(vid, use_proxy=True):
-    clients = [
-        (
-            "innertube_android_vr",
-            {
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.60.19",
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "osName": "Android",
-                "osVersion": "12L",
-                "androidSdkVersion": 32,
-                "hl": "en",
-                "gl": "IN"
-            },
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-        ),
-        (
-            "innertube_ios",
-            {
-                "clientName": "IOS",
-                "clientVersion": "19.29.1",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "17.5.1",
-                "hl": "en",
-                "gl": "IN"
-            },
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
-        )
-    ]
-
-    errs = []
-    for tag, ctx, ua in clients:
-        try:
-            api_url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
-            payload = json.dumps({
-                "context": {"client": ctx},
-                "videoId": vid,
-                "playbackContext": {
-                    "contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}
-                },
-                "contentCheckOk": True,
-                "racyCheckOk": True
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                api_url,
-                data=payload,
-                headers={"Content-Type": "application/json", "User-Agent": ua}
-            )
-            with urlopen_yt(req, timeout=5.5, use_proxy=use_proxy) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                ps = data.get("playabilityStatus") or {}
-                if ps.get("status") != "OK":
-                    errs.append(f"[{tag}] {ps.get('status')}: {ps.get('reason', '')[:80]}")
-                    continue
-
-                sd = data.get("streamingData") or {}
-                formats = (sd.get("adaptiveFormats") or []) + (sd.get("formats") or [])
-                best_m4a = ""
-                best_any = ""
-                for fmt in formats:
-                    u = fmt.get("url") or ""
-                    mime = (fmt.get("mimeType") or "").lower()
-                    if not u.startswith("http"):
-                        continue
-                    if mime.startswith("audio/mp4"):
-                        best_m4a = u
-                        break
-                    elif mime.startswith("audio/") and not best_any:
-                        best_any = u
-
-                chosen = best_m4a or best_any
-                if chosen:
-                    return chosen, f"{'proxy' if use_proxy else 'direct'}_{tag}", ""
-                errs.append(f"[{tag}] ciphered formats only")
-        except Exception as e:
-            errs.append(f"[{tag}] {str(e)[:90]}")
-
-    return "", "", " | ".join(errs)
-
-
-# --- २. इन-मेमरी yt_dlp द्वारे ऑडिओ लिंक मिळवणे (सब-प्रोसेस स्टार्टअप टाळून) ---
+# --- १. इन-मेमरी yt_dlp द्वारे सर्व फॉरमॅटमधून सर्वात हलका ऑडिओ स्ट्रीम निवडणे ---
 def _pick_audio_url_from_ydl_info(info):
     if not isinstance(info, dict):
         return ""
+
+    fmts = info.get("formats") or []
+    audio_only = []
+    combined_with_audio = []
+    any_http = []
+
+    for fmt in fmts:
+        u = fmt.get("url") or ""
+        if not u.startswith("http"):
+            continue
+        any_http.append(fmt)
+        acodec = (fmt.get("acodec") or "unknown").lower()
+        vcodec = (fmt.get("vcodec") or "unknown").lower()
+        tbr = fmt.get("abr") or fmt.get("tbr") or 9999
+
+        if vcodec == "none" and acodec != "none":
+            audio_only.append((tbr, u))
+        elif acodec != "none":
+            combined_with_audio.append((tbr, u))
+
+    # १. ऑडिओ-ओन्ली स्ट्रीम असल्यास मध्यम बिटरेट (48-160 kbps) निवडा
+    if audio_only:
+        audio_only.sort(key=lambda x: x[0])
+        for tbr, u in audio_only:
+            if tbr >= 48:
+                return u
+        return audio_only[0][1]
+
+    # २. जर tv क्लायंटने एकत्रित (Audio+Video) स्ट्रीम दिले असतील तर सर्वात हलका (कमी डेटा) स्ट्रीम निवडा
+    if combined_with_audio:
+        combined_with_audio.sort(key=lambda x: x[0])
+        return combined_with_audio[0][1]
+
     if isinstance(info.get("url"), str) and info["url"].startswith("http"):
         return info["url"]
-    for key in ("requested_formats", "formats"):
-        fmts = info.get(key) or []
-        for fmt in reversed(fmts):
-            u = fmt.get("url") or ""
-            acodec = fmt.get("acodec") or "none"
-            vcodec = fmt.get("vcodec") or "none"
-            if u.startswith("http") and acodec != "none" and vcodec == "none":
-                return u
-        for fmt in reversed(fmts):
-            u = fmt.get("url") or ""
-            if u.startswith("http"):
-                return u
+
+    if any_http:
+        return any_http[0]["url"]
+
     return ""
 
 
@@ -825,9 +766,14 @@ def _fetch_inprocess_ytdlp_audio(vid):
     proxy = get_proxy()
     ck_path = ensure_cookie_file()
 
+    # आधी यशस्वी ठरलेला client सर्वप्रथम वापरा
     attempts = []
     if proxy and ck_path:
-        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv", "web_safari"]))
+        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv"]))
+        attempts.append(("ydl_proxy_cookies_safari", proxy, ck_path, ["web_safari"]))
+    elif ck_path:
+        attempts.append(("ydl_cookies_tv", None, ck_path, ["tv"]))
+
     if proxy:
         attempts.append(("ydl_proxy_android_vr", proxy, None, ["android_vr"]))
     attempts.append(("ydl_direct_android_vr", None, None, ["android_vr"]))
@@ -835,7 +781,7 @@ def _fetch_inprocess_ytdlp_audio(vid):
     errs = []
     for tag, prx, ck, clients in attempts:
         opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "format": "bestaudio*/best*/best",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -856,7 +802,7 @@ def _fetch_inprocess_ytdlp_audio(vid):
                     return u, bool(prx), tag, ""
                 errs.append(f"[{tag}] empty url")
         except Exception as e:
-            errs.append(f"[{tag}] {str(e)[:120]}")
+            errs.append(f"[{tag}] {str(e)[:140]}")
 
     return "", True, "", " | ".join(errs)
 
@@ -869,52 +815,37 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
             return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
 
     with RESOLVE_LOCK:
-        # लॉक मिळाल्यानंतर पुन्हा कॅश तपासा (जर आधीच्या विनंतीने आत्ताच काढली असेल तर)
         if not force_refresh:
             cached = STREAM_URL_CACHE.get(vid)
             if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
                 return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
 
-        all_errs = []
-
-        # १. सर्वात जलद (०.५ सेकंद): शुद्ध Python Innertube API (प्रॉक्सीद्वारे)
-        if get_proxy():
-            u, tag, err = _fetch_innertube_direct_audio(vid, use_proxy=True)
-            if u:
-                STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": True, "tag": tag, "ts": time.time()}
-                _save_cache()
-                return u, True, tag
-            if err:
-                all_errs.append(err)
-
-        # २. थेट Innertube API (प्रॉक्सीशिवाय)
-        u, tag, err = _fetch_innertube_direct_audio(vid, use_proxy=False)
-        if u:
-            STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": False, "tag": tag, "ts": time.time()}
-            _save_cache()
-            return u, False, tag
-        if err:
-            all_errs.append(err)
-
-        # ३. इन-मेमरी yt_dlp (एकच हलकी विनंती, कुकीजसह)
         u, use_p, tag, err = _fetch_inprocess_ytdlp_audio(vid)
         if u:
             STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "ts": time.time()}
             _save_cache()
             return u, use_p, tag
-        if err:
-            all_errs.append(err)
 
-        LAST_LOG["error"] = " || ".join(all_errs)
+        LAST_LOG["error"] = err
         return "", True, ""
 
 
-# --- ३. थेट Python Proxy द्वारे ऑडिओ चंक्स ffmpeg ला पाठवणे ---
-def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev):
-    if ch_start > 0 or ch_end > 0:
-        sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else ["--download-sections", f"*{ch_start}-inf"]
+# --- २. थेट Python Proxy किंवा yt-dlp पाइपद्वारे ऑडिओ चंक्स ffmpeg ला पाठवणे ---
+def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abort_ev):
+    is_hls = ("m3u8" in audio_url.lower()) or ("manifest" in audio_url.lower())
+
+    # जर HLS (m3u8) स्ट्रीम असेल किंवा Jukebox मधील मधले गाणे (ch_start > 0) असेल तर yt-dlp पाइप वापरा
+    if is_hls or ch_start > 0 or ch_end > 0:
+        sec_args = []
+        if ch_end > ch_start:
+            sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"]
+        elif ch_start > 0:
+            sec_args = ["--download-sections", f"*{ch_start}-inf"]
+
         proxy_args = get_proxy_args() if use_proxy else []
-        cookie_args = get_cookie_args()
+        cookie_args = get_cookie_args() if "cookies" in tag else []
+        client_name = "web_safari" if "safari" in tag else ("android_vr" if "android_vr" in tag else "tv")
+
         yt_cmd = [
             *get_ytdlp_cmd(),
             "--force-ipv4",
@@ -922,10 +853,10 @@ def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev)
             "--no-playlist",
             "--no-warnings",
             "--no-check-certificates",
-            "--extractor-args", "youtube:player_client=tv,android_vr",
+            "--extractor-args", f"youtube:player_client={client_name}",
             *proxy_args,
             *cookie_args,
-            "-f", "bestaudio/best",
+            "-f", "bestaudio*/best*/best",
             *sec_args,
             "-o", "-",
             f"https://www.youtube.com/watch?v={vid}"
@@ -940,7 +871,7 @@ def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev)
         ff_proc = subprocess.Popen(ff_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         yt_proc.stdout.close()
 
-        def cleanup_sec():
+        def cleanup_pipe():
             for p in (ff_proc, yt_proc):
                 try:
                     p.kill()
@@ -948,8 +879,9 @@ def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev)
                 except Exception:
                     pass
 
-        return ff_proc.stdout, cleanup_sec
+        return ff_proc.stdout, cleanup_pipe
 
+    # थेट videoplayback URL साठी: Python Proxy -> ffmpeg थेट पाईप (१ सेकंदात ऑडिओ सुरू)
     ff_cmd = [
         "ffmpeg", "-loglevel", "error",
         "-probesize", "32768", "-analyzeduration", "500000", "-fflags", "+nobuffer",
@@ -1002,7 +934,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_only_inprocess",
+        "mode": "youtube_cookies_priority",
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
@@ -1296,7 +1228,7 @@ def yt_stream():
 
                 LAST_LOG["source_used"] = tag
                 LAST_LOG["status"] = "opening_stream"
-                stdout_pipe, cleanup = stream_audio_pipeline(audio_url, use_proxy, base_vid, ch_start, ch_end, abort_ev)
+                stdout_pipe, cleanup = stream_audio_pipeline(audio_url, use_proxy, tag, base_vid, ch_start, ch_end, abort_ev)
                 try:
                     first_chunk = stdout_pipe.read(2048)
                     if first_chunk:
