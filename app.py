@@ -84,6 +84,16 @@ def get_proxy_args():
     return ["--proxy", proxy] if proxy else []
 
 
+def urlopen_yt(req, timeout=6.0):
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def extract_youtube_ids(url):
     vid_match = re.search(
         r"(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})",
@@ -355,6 +365,9 @@ def score_track_match(query, cand_title, cand_extra=""):
         if bad in t_low and bad not in query.lower():
             score -= 40
 
+    if "jhankar" in t_low and "jhankar" not in query.lower():
+        score -= 15
+
     return max(score, 0)
 
 
@@ -412,7 +425,7 @@ def search_jiosaavn_track(query):
                     best_score = sc
                     best_url = dec
                     best_title = cand_title
-        if best_score >= 80:
+        if best_score >= 85:
             break
 
     if best_score >= 55 and best_url:
@@ -547,29 +560,45 @@ def _parse_ts_to_sec(ts_str):
 
 
 def _clean_chapter_song_title(cand):
-    cand = re.sub(r'^[\d०-९\.\)\-\–\—\:\|\•\*\s]+', '', cand).strip()
-    cand = re.sub(r'[\-\–\—\:\|\s]*\(?\s*\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?\s*\)?\s*$', '', cand).strip()
+    cand = re.sub(r'^[\d०-९\.\)\-\–\—\:\|\•\*\►\♪\s]+', '', cand).strip()
+    cand = re.sub(r'[\-\–\—\:\|\s]*\(?\s*\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?\s*(?:[\-\–]\s*\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)?\s*\)?\s*$', '', cand).strip()
     return cand
 
 
 def _parse_timestamps_from_text(desc_text):
     chapters = []
     seen = set()
+
     for line in desc_text.splitlines():
         ln = line.translate(_MARATHI_DIGITS).strip()
         if not ln:
             continue
+
+        # नमुना ०: 00:00 - 03:45 गाण्याचे नाव
+        m0 = re.match(
+            r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*[\-\–\—to]+\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
+            ln,
+            flags=re.I
+        )
+        # नमुना १: 00:00 गाण्याचे नाव किंवा 1. 00:00 - गाण्याचे नाव
         m1 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$',
             ln
         )
+        # नमुना २: 1. गाण्याचे नाव - 00:00 किंवा गाण्याचे नाव (00:00)
         m2 = re.match(
             r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*$',
             ln
         )
+
         cand = ""
         start_s = 0
-        if m1 and len(m1.group(2).strip()) >= 3:
+        end_s = None
+        if m0 and len(m0.group(3).strip()) >= 3:
+            start_s = _parse_ts_to_sec(m0.group(1))
+            end_s = _parse_ts_to_sec(m0.group(2))
+            cand = m0.group(3).strip()
+        elif m1 and len(m1.group(2).strip()) >= 3:
             start_s = _parse_ts_to_sec(m1.group(1))
             cand = m1.group(2).strip()
         elif m2 and len(m2.group(1).strip()) >= 3:
@@ -580,8 +609,27 @@ def _parse_timestamps_from_text(desc_text):
             cand = _clean_chapter_song_title(cand)
             if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end", "songs", "tracklist") and cand not in seen:
                 seen.add(cand)
-                chapters.append({"title": cand, "start": start_s})
+                item = {"title": cand, "start": start_s}
+                if end_s and end_s > start_s:
+                    item["end"] = end_s
+                chapters.append(item)
 
+    # नमुना ३: वर्णनात टाइमस्टॅम्प नसतील पण "Song : गाण्याचे नाव" असे अनेक भाग असतील
+    if len(chapters) < 2:
+        song_tags = []
+        seen_tags = set()
+        for line in desc_text.splitlines():
+            ln = line.strip()
+            m_tag = re.match(r'^(?:song|track|गाणे|गीत)\s*[:\-\–]\s*(.+)$', ln, flags=re.I)
+            if m_tag:
+                cand = _clean_chapter_song_title(m_tag.group(1))
+                if len(cand) >= 3 and cand not in seen_tags and "http" not in cand.lower():
+                    seen_tags.add(cand)
+                    song_tags.append({"title": cand, "start": len(song_tags) * 240})
+        if len(song_tags) >= 2:
+            chapters = song_tags
+
+    # नमुना ४: क्रमांकित यादी (1. गाणे, 2. गाणे...)
     if len(chapters) < 2:
         numbered = []
         seen_num = set()
@@ -642,6 +690,8 @@ def _walk_yt_initial_data(node, chapters_out, seen_ch, desc_texts):
 
 def _finalize_chapters(chapters):
     for i in range(len(chapters)):
+        if chapters[i].get("end"):
+            continue
         if i + 1 < len(chapters) and chapters[i + 1].get("start", 0) > chapters[i].get("start", 0):
             chapters[i]["end"] = chapters[i + 1]["start"]
         else:
@@ -662,7 +712,7 @@ def _task_watch_html(vid):
                 "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
             }
         )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urlopen_yt(req, timeout=6.0) as resp:
             page_html = resp.read().decode("utf-8", errors="ignore")
 
             for var_pat in (
@@ -718,9 +768,8 @@ def _task_innertube_player(vid):
         body = json.dumps({
             "context": {
                 "client": {
-                    "clientName": "ANDROID",
-                    "clientVersion": "19.29.37",
-                    "androidSdkVersion": 34,
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
                     "hl": "en",
                     "gl": "IN"
                 }
@@ -732,10 +781,10 @@ def _task_innertube_player(vid):
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urlopen_yt(req, timeout=6.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             vd = data.get("videoDetails") or {}
             t = html.unescape(vd.get("title") or "").strip()
@@ -771,7 +820,7 @@ def _task_innertube_next(vid):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urlopen_yt(req, timeout=6.0) as resp:
             yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
             if len(chapters) < 2:
@@ -784,6 +833,45 @@ def _task_innertube_next(vid):
     except Exception as e:
         print("Innertube next task warning:", e)
     return "", "", _finalize_chapters(chapters)
+
+
+def _task_ytdlp_meta(vid):
+    title, author, chapters = "", "", []
+    try:
+        cmd = [
+            *get_ytdlp_cmd(),
+            "--force-ipv4",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download",
+            "--extractor-args", "youtube:player_client=web,mweb,tv_simply",
+            "--dump-single-json",
+            *get_proxy_args(),
+            f"https://www.youtube.com/watch?v={vid}"
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=9.0)
+        if res.returncode == 0 and res.stdout.strip():
+            info = json.loads(res.stdout)
+            cand = (info.get("title") or "").strip()
+            if not is_invalid_yt_title(cand):
+                title = cand
+            author = (info.get("uploader") or info.get("channel") or "").strip()
+            if info.get("chapters"):
+                for ch in info["chapters"]:
+                    ch_t = _clean_chapter_song_title((ch.get("title") or "").strip())
+                    if ch_t:
+                        chapters.append({
+                            "title": ch_t,
+                            "start": int(ch.get("start_time") or 0),
+                            "end": int(ch.get("end_time") or (int(ch.get("start_time") or 0) + 420))
+                        })
+            if len(chapters) < 2 and info.get("description"):
+                parsed = _parse_timestamps_from_text(info["description"])
+                if len(parsed) > len(chapters):
+                    chapters = parsed
+    except Exception as e:
+        print("yt-dlp meta task warning:", e)
+    return title, author, _finalize_chapters(chapters)
 
 
 def _task_oembed(vid):
@@ -817,15 +905,15 @@ def fetch_video_meta(vid, need_chapters=False):
     if title and (not need_chapters or checked_full or len(chapters) >= 2):
         return title, author, orig_query
 
-    # सर्व स्रोत एकाच वेळी (Parallel) कमाल ६ सेकंदांत तपासा जेणेकरून ESP32 टाइमआऊट होणार नाही
     tasks = [_task_watch_html, _task_innertube_player, _task_oembed]
     if need_chapters:
-        tasks.append(_task_innertube_next)
+        tasks.extend([_task_innertube_next, _task_ytdlp_meta])
 
+    wait_budget = 9.5 if need_chapters else 5.5
     executor = ThreadPoolExecutor(max_workers=len(tasks))
     futures = [executor.submit(fn, vid) for fn in tasks]
     try:
-        for fut in as_completed(futures, timeout=6.0):
+        for fut in as_completed(futures, timeout=wait_budget):
             try:
                 t_res, a_res, ch_res = fut.result()
                 if t_res and not title:
@@ -864,7 +952,7 @@ def fetch_playlist_items_from_rss(plist_id, max_items=25):
             rss_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urlopen_yt(req, timeout=6.0) as resp:
             xml_bytes = resp.read()
             root = ET.fromstring(xml_bytes)
             atom_ns = "{http://www.w3.org/2005/Atom}"
@@ -938,7 +1026,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urlopen_yt(req, timeout=6.0) as resp:
             yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             raw_items = []
             _walk_playlist_videos(yt_data, raw_items, set())
