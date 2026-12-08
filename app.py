@@ -15,7 +15,6 @@ import traceback
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify, Response, stream_with_context
 
 try:
@@ -23,11 +22,17 @@ try:
 except ImportError:
     edge_tts = None
 
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
 app = Flask(__name__)
 
 CACHE_FILE = "/tmp/shiva_yt_only_cache.json"
 COOKIE_FILE = "/tmp/shiva_yt_cookies.txt"
 CACHE_LOCK = threading.Lock()
+RESOLVE_LOCK = threading.Lock()
 TTS_JOBS = {}
 TTS_LOCK = threading.Lock()
 
@@ -101,20 +106,25 @@ def _sanitize_netscape_cookies(raw_ck):
     return "\n".join(out_lines) + "\n", valid_count
 
 
-def get_cookie_args():
+def ensure_cookie_file():
     raw_ck = os.environ.get("YT_COOKIES", "").strip()
     if not raw_ck:
-        return []
+        return ""
     try:
         clean_content, count = _sanitize_netscape_cookies(raw_ck)
         if count == 0:
-            return []
+            return ""
         with open(COOKIE_FILE, "w", encoding="utf-8") as f:
             f.write(clean_content)
-        return ["--cookies", COOKIE_FILE]
+        return COOKIE_FILE
     except Exception as e:
         print("Cookie write warning:", e)
-        return []
+        return ""
+
+
+def get_cookie_args():
+    ck_path = ensure_cookie_file()
+    return ["--cookies", ck_path] if ck_path else []
 
 
 LAST_LOG = {
@@ -165,7 +175,7 @@ def get_proxy_args():
     return ["--proxy", proxy] if proxy else []
 
 
-def urlopen_yt(req, timeout=8.0, use_proxy=True):
+def urlopen_yt(req, timeout=7.0, use_proxy=True):
     proxy = get_proxy() if use_proxy else ""
     if proxy:
         opener = urllib.request.build_opener(
@@ -467,145 +477,6 @@ def _finalize_chapters(chapters, total_duration=0):
     return chapters
 
 
-def _task_watch_html(vid):
-    title, author, chapters, duration = "", "", [], 0
-    seen, desc_texts = set(), []
-    try:
-        watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
-        req = urllib.request.Request(
-            watch_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb"
-            }
-        )
-        with urlopen_yt(req, timeout=5.5) as resp:
-            page_html = resp.read().decode("utf-8", errors="ignore")
-
-            for var_pat in (
-                r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*\{',
-                r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{'
-            ):
-                m_json = re.search(var_pat, page_html)
-                if m_json:
-                    try:
-                        decoder = json.JSONDecoder()
-                        obj, _ = decoder.raw_decode(page_html, m_json.end() - 1)
-                        vd = obj.get("videoDetails") or {}
-                        if vd.get("videoId") == vid:
-                            t_cand = html.unescape(vd.get("title") or "").strip()
-                            if t_cand and not is_invalid_yt_title(t_cand):
-                                title = t_cand
-                            if vd.get("author"):
-                                author = html.unescape(vd["author"]).strip()
-                            if vd.get("lengthSeconds"):
-                                duration = int(vd["lengthSeconds"])
-                            if vd.get("shortDescription"):
-                                desc_texts.append(vd["shortDescription"])
-                        _walk_yt_initial_data(obj, chapters, seen, desc_texts)
-                    except Exception:
-                        pass
-
-            if not title:
-                for pat in (
-                    r'<meta\s+property="og:title"\s+content="([^"]+)"',
-                    r'<meta\s+name="title"\s+content="([^"]+)"',
-                    r"<title>(.*?)\s*-\s*YouTube</title>"
-                ):
-                    m = re.search(pat, page_html, flags=re.I | re.S)
-                    if m:
-                        cand = html.unescape(m.group(1)).strip()
-                        if not is_invalid_yt_title(cand):
-                            title = cand
-                            break
-
-            if len(chapters) < 2:
-                for d_txt in desc_texts:
-                    parsed = _parse_timestamps_from_text(d_txt)
-                    if len(parsed) > len(chapters):
-                        chapters = parsed
-                    if len(chapters) >= 2:
-                        break
-    except Exception as e:
-        print("Watch HTML task warning:", e)
-    return title, author, _finalize_chapters(chapters, duration), duration
-
-
-def _task_innertube_player(vid):
-    try:
-        api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
-        body = json.dumps({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20241126.01.00",
-                    "hl": "en",
-                    "gl": "IN"
-                }
-            },
-            "videoId": vid
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            api_url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            }
-        )
-        with urlopen_yt(req, timeout=5.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            vd = data.get("videoDetails") or {}
-            t = html.unescape(vd.get("title") or "").strip()
-            auth = html.unescape(vd.get("author") or "").strip()
-            dur = int(vd.get("lengthSeconds") or 0)
-            desc = vd.get("shortDescription") or ""
-            ch = _finalize_chapters(_parse_timestamps_from_text(desc), dur) if desc else []
-            return (t if not is_invalid_yt_title(t) else ""), auth, ch, dur
-    except Exception as e:
-        print("Innertube player task warning:", e)
-        return "", "", [], 0
-
-
-def _task_innertube_next(vid):
-    chapters, seen, desc_texts = [], set(), []
-    try:
-        api_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
-        body = json.dumps({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20241126.01.00",
-                    "hl": "en",
-                    "gl": "IN"
-                }
-            },
-            "videoId": vid
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            api_url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            }
-        )
-        with urlopen_yt(req, timeout=5.5) as resp:
-            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
-            if len(chapters) < 2:
-                for d_txt in desc_texts:
-                    parsed = _parse_timestamps_from_text(d_txt)
-                    if len(parsed) > len(chapters):
-                        chapters = parsed
-                    if len(chapters) >= 2:
-                        break
-    except Exception as e:
-        print("Innertube next task warning:", e)
-    return "", "", _finalize_chapters(chapters, 0), 0
-
-
 def _store_chapter_entries(vid, author, chapters):
     items = []
     for idx, ch in enumerate(chapters[:25]):
@@ -637,35 +508,89 @@ def fetch_video_meta(vid, need_chapters=False):
     if title and (not need_chapters or checked_full or len(chapters) >= 2):
         return title, author
 
-    tasks = [_task_watch_html, _task_innertube_player]
-    if need_chapters:
-        tasks.append(_task_innertube_next)
-
-    executor = ThreadPoolExecutor(max_workers=len(tasks))
-    futures = [executor.submit(fn, vid) for fn in tasks]
+    # जलद Innertube Player API द्वारे शीर्षक, लांबी व वर्णन एकाच विनंतीत मिळवा
     try:
-        for fut in as_completed(futures, timeout=6.0):
-            try:
-                t_res, a_res, ch_res, dur_res = fut.result()
-                if t_res and not title:
-                    title = t_res
-                if a_res and not author:
-                    author = a_res
-                if dur_res and not duration:
-                    duration = dur_res
-                if len(ch_res) > len(chapters):
-                    chapters = ch_res
-                if title and (not need_chapters or len(chapters) >= 2):
-                    break
-            except Exception:
-                pass
-    except Exception:
-        pass
-    finally:
-        executor.shutdown(wait=False)
+        api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        body = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "IN"
+                }
+            },
+            "videoId": vid
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+        )
+        with urlopen_yt(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            vd = data.get("videoDetails") or {}
+            t_cand = html.unescape(vd.get("title") or "").strip()
+            if t_cand and not is_invalid_yt_title(t_cand):
+                title = t_cand
+            if vd.get("author"):
+                author = html.unescape(vd["author"]).strip()
+            if vd.get("lengthSeconds"):
+                duration = int(vd["lengthSeconds"])
+            desc = vd.get("shortDescription") or ""
+            if desc and len(chapters) < 2:
+                chapters = _finalize_chapters(_parse_timestamps_from_text(desc), duration)
+    except Exception as e:
+        print("Player meta warning:", e)
 
-    if chapters:
-        chapters = _finalize_chapters(chapters, duration)
+    if need_chapters and len(chapters) < 2:
+        try:
+            next_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+            body = json.dumps({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20241126.01.00",
+                        "hl": "en",
+                        "gl": "IN"
+                    }
+                },
+                "videoId": vid
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                next_url,
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+            )
+            with urlopen_yt(req, timeout=5.0) as resp:
+                yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                ch_out, seen_ch, desc_texts = [], set(), []
+                _walk_yt_initial_data(yt_data, ch_out, seen_ch, desc_texts)
+                if len(ch_out) < 2:
+                    for d_txt in desc_texts:
+                        parsed = _parse_timestamps_from_text(d_txt)
+                        if len(parsed) > len(ch_out):
+                            ch_out = parsed
+                if len(ch_out) > len(chapters):
+                    chapters = _finalize_chapters(ch_out, duration)
+        except Exception as e:
+            print("Next meta warning:", e)
+
+    if not title:
+        try:
+            oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&format=json"
+            req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                cand = html.unescape(data.get("title", "")).strip()
+                if not is_invalid_yt_title(cand):
+                    title = cand
+                    author = html.unescape(data.get("author_name", "")).strip()
+        except Exception:
+            pass
 
     if title and not is_invalid_yt_title(title):
         META_CACHE[vid] = {
@@ -788,37 +713,152 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. समांतर (Parallel) पद्धतीने २ सेकंदांत थेट YouTube ऑडिओ URL मिळवणे ---
-def _resolve_worker_task(tag, yt_args):
-    cmd = [
-        *get_ytdlp_cmd(),
-        "--force-ipv4",
-        "--no-playlist",
-        "--no-warnings",
-        "--no-check-certificates",
-        "--socket-timeout", "6",
-        "-g",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        *yt_args
+# --- १. ०.५ सेकंदांत शुद्ध Python Innertube API द्वारे ऑडिओ लिंक मिळवणे ---
+def _fetch_innertube_direct_audio(vid, use_proxy=True):
+    clients = [
+        (
+            "innertube_android_vr",
+            {
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.60.19",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "IN"
+            },
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        ),
+        (
+            "innertube_ios",
+            {
+                "clientName": "IOS",
+                "clientVersion": "19.29.1",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "17.5.1",
+                "hl": "en",
+                "gl": "IN"
+            },
+            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+        )
     ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7.5)
-        if res.returncode == 0 and res.stdout.strip():
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
-            if lines:
-                chosen = lines[-1]
-                for ln in lines:
-                    if "mime=audio" in ln:
-                        chosen = ln
+
+    errs = []
+    for tag, ctx, ua in clients:
+        try:
+            api_url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
+            payload = json.dumps({
+                "context": {"client": ctx},
+                "videoId": vid,
+                "playbackContext": {
+                    "contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}
+                },
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                api_url,
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": ua}
+            )
+            with urlopen_yt(req, timeout=5.5, use_proxy=use_proxy) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                ps = data.get("playabilityStatus") or {}
+                if ps.get("status") != "OK":
+                    errs.append(f"[{tag}] {ps.get('status')}: {ps.get('reason', '')[:80]}")
+                    continue
+
+                sd = data.get("streamingData") or {}
+                formats = (sd.get("adaptiveFormats") or []) + (sd.get("formats") or [])
+                best_m4a = ""
+                best_any = ""
+                for fmt in formats:
+                    u = fmt.get("url") or ""
+                    mime = (fmt.get("mimeType") or "").lower()
+                    if not u.startswith("http"):
+                        continue
+                    if mime.startswith("audio/mp4"):
+                        best_m4a = u
                         break
-                return tag, chosen, ""
-        err = (res.stderr or "").strip().splitlines()
-        last_err = err[-1] if err else "no url returned"
-        return tag, "", last_err[-180:]
-    except subprocess.TimeoutExpired:
-        return tag, "", "timeout (7.5s)"
-    except Exception as e:
-        return tag, "", str(e)[:150]
+                    elif mime.startswith("audio/") and not best_any:
+                        best_any = u
+
+                chosen = best_m4a or best_any
+                if chosen:
+                    return chosen, f"{'proxy' if use_proxy else 'direct'}_{tag}", ""
+                errs.append(f"[{tag}] ciphered formats only")
+        except Exception as e:
+            errs.append(f"[{tag}] {str(e)[:90]}")
+
+    return "", "", " | ".join(errs)
+
+
+# --- २. इन-मेमरी yt_dlp द्वारे ऑडिओ लिंक मिळवणे (सब-प्रोसेस स्टार्टअप टाळून) ---
+def _pick_audio_url_from_ydl_info(info):
+    if not isinstance(info, dict):
+        return ""
+    if isinstance(info.get("url"), str) and info["url"].startswith("http"):
+        return info["url"]
+    for key in ("requested_formats", "formats"):
+        fmts = info.get(key) or []
+        for fmt in reversed(fmts):
+            u = fmt.get("url") or ""
+            acodec = fmt.get("acodec") or "none"
+            vcodec = fmt.get("vcodec") or "none"
+            if u.startswith("http") and acodec != "none" and vcodec == "none":
+                return u
+        for fmt in reversed(fmts):
+            u = fmt.get("url") or ""
+            if u.startswith("http"):
+                return u
+    return ""
+
+
+def _fetch_inprocess_ytdlp_audio(vid):
+    if yt_dlp is None:
+        return "", True, "", "yt_dlp module missing"
+
+    video_url = f"https://www.youtube.com/watch?v={vid}"
+    proxy = get_proxy()
+    ck_path = ensure_cookie_file()
+
+    attempts = []
+    if proxy and ck_path:
+        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv", "web_safari"]))
+    if proxy:
+        attempts.append(("ydl_proxy_android_vr", proxy, None, ["android_vr"]))
+    attempts.append(("ydl_direct_android_vr", None, None, ["android_vr"]))
+
+    errs = []
+    for tag, prx, ck, clients in attempts:
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "nocheckcertificate": True,
+            "socket_timeout": 8,
+            "extractor_args": {"youtube": {"player_client": clients}},
+        }
+        if prx:
+            opts["proxy"] = prx
+        if ck:
+            opts["cookiefile"] = ck
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(video_url, download=False)
+                u = _pick_audio_url_from_ydl_info(info)
+                if u:
+                    return u, bool(prx), tag, ""
+                errs.append(f"[{tag}] empty url")
+        except Exception as e:
+            errs.append(f"[{tag}] {str(e)[:120]}")
+
+    return "", True, "", " | ".join(errs)
 
 
 def resolve_youtube_audio_url_fast(vid, force_refresh=False):
@@ -828,62 +868,49 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
         if cached and cached.get("url") and (now - cached.get("ts", 0) < 7200):
             return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
 
-    video_url = f"https://www.youtube.com/watch?v={vid}"
-    proxy_args = get_proxy_args()
-    cookie_args = get_cookie_args()
+    with RESOLVE_LOCK:
+        # लॉक मिळाल्यानंतर पुन्हा कॅश तपासा (जर आधीच्या विनंतीने आत्ताच काढली असेल तर)
+        if not force_refresh:
+            cached = STREAM_URL_CACHE.get(vid)
+            if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
+                return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
 
-    candidates = []
-    if proxy_args:
-        candidates.append((
-            "proxy_android_vr",
-            ["--extractor-args", "youtube:player_client=android_vr", *proxy_args, video_url],
-            True
-        ))
-        if cookie_args:
-            candidates.append((
-                "proxy_cookies_tv",
-                ["--extractor-args", "youtube:player_client=tv", *proxy_args, *cookie_args, video_url],
-                True
-            ))
-            candidates.append((
-                "proxy_cookies_mweb",
-                ["--extractor-args", "youtube:player_client=mweb", *proxy_args, *cookie_args, video_url],
-                True
-            ))
+        all_errs = []
 
-    candidates.append((
-        "direct_android_vr",
-        ["--extractor-args", "youtube:player_client=android_vr", video_url],
-        False
-    ))
-
-    proxy_map = {tag: use_p for tag, _, use_p in candidates}
-    errors = []
-
-    executor = ThreadPoolExecutor(max_workers=len(candidates))
-    futures = [executor.submit(_resolve_worker_task, tag, args) for tag, args, _ in candidates]
-    try:
-        for fut in as_completed(futures, timeout=8.5):
-            tag, url, err = fut.result()
-            if url:
-                use_p = proxy_map.get(tag, True)
-                STREAM_URL_CACHE[vid] = {"url": url, "use_proxy": use_p, "tag": tag, "ts": now}
+        # १. सर्वात जलद (०.५ सेकंद): शुद्ध Python Innertube API (प्रॉक्सीद्वारे)
+        if get_proxy():
+            u, tag, err = _fetch_innertube_direct_audio(vid, use_proxy=True)
+            if u:
+                STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": True, "tag": tag, "ts": time.time()}
                 _save_cache()
-                return url, use_p, tag
-            elif err:
-                errors.append(f"[{tag}] {err}")
-    except Exception:
-        errors.append("parallel resolver timeout")
-    finally:
-        executor.shutdown(wait=False)
+                return u, True, tag
+            if err:
+                all_errs.append(err)
 
-    LAST_LOG["error"] = " | ".join(errors)
-    return "", True, ""
+        # २. थेट Innertube API (प्रॉक्सीशिवाय)
+        u, tag, err = _fetch_innertube_direct_audio(vid, use_proxy=False)
+        if u:
+            STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": False, "tag": tag, "ts": time.time()}
+            _save_cache()
+            return u, False, tag
+        if err:
+            all_errs.append(err)
+
+        # ३. इन-मेमरी yt_dlp (एकच हलकी विनंती, कुकीजसह)
+        u, use_p, tag, err = _fetch_inprocess_ytdlp_audio(vid)
+        if u:
+            STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "ts": time.time()}
+            _save_cache()
+            return u, use_p, tag
+        if err:
+            all_errs.append(err)
+
+        LAST_LOG["error"] = " || ".join(all_errs)
+        return "", True, ""
 
 
-# --- २. थेट Python Proxy द्वारे ऑडिओ चंक्स ffmpeg ला पाठवणे (झटपट प्लेबॅक) ---
+# --- ३. थेट Python Proxy द्वारे ऑडिओ चंक्स ffmpeg ला पाठवणे ---
 def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev):
-    # जर Jukebox मधील मधले गाणे (ch_start > 0) असेल तर yt-dlp --download-sections वापरा
     if ch_start > 0 or ch_end > 0:
         sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else ["--download-sections", f"*{ch_start}-inf"]
         proxy_args = get_proxy_args() if use_proxy else []
@@ -895,7 +922,7 @@ def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev)
             "--no-playlist",
             "--no-warnings",
             "--no-check-certificates",
-            "--extractor-args", "youtube:player_client=android_vr,tv",
+            "--extractor-args", "youtube:player_client=tv,android_vr",
             *proxy_args,
             *cookie_args,
             "-f", "bestaudio/best",
@@ -923,7 +950,6 @@ def stream_audio_pipeline(audio_url, use_proxy, vid, ch_start, ch_end, abort_ev)
 
         return ff_proc.stdout, cleanup_sec
 
-    # सामान्य सिंगल गाणी आणि प्लेलिस्टमधील गाण्यांसाठी: Python Proxy -> ffmpeg थेट पाईप (१ सेकंदात सुरू)
     ff_cmd = [
         "ffmpeg", "-loglevel", "error",
         "-probesize", "32768", "-analyzeduration", "500000", "-fflags", "+nobuffer",
@@ -976,7 +1002,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_only_parallel",
+        "mode": "youtube_only_inprocess",
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
@@ -1108,9 +1134,6 @@ def build_single_video_items(vid):
     LAST_LOG["chapters_found"] = len(chapters)
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
-    # गाण्याची लिंक आधीच बॅकग्राउंडमध्ये तयार ठेवा
-    threading.Thread(target=resolve_youtube_audio_url_fast, args=(vid,), daemon=True).start()
-
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
         _save_cache()
@@ -1146,40 +1169,32 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(rss_items[0]["id"],), daemon=True).start()
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(it_items[0]["id"],), daemon=True).start()
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
     max_items = 25 if is_url else 10
 
-    cmd = [
-        *get_ytdlp_cmd(),
-        "--force-ipv4",
-        "--flat-playlist",
-        "--dump-single-json",
-        "--no-warnings",
-        "--no-check-certificates",
-        "--extractor-args", "youtube:player_client=android_vr",
-        *get_proxy_args(),
-        "--playlist-end", str(max_items),
-        target
-    ]
-
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        items = []
-
-        if res.returncode == 0 and res.stdout.strip():
-            data = json.loads(res.stdout)
-            if "entries" in data and data["entries"]:
-                for entry in data["entries"]:
+    if yt_dlp is not None:
+        try:
+            opts = {
+                "extract_flat": True,
+                "quiet": True,
+                "no_warnings": True,
+                "playlistend": max_items,
+            }
+            if get_proxy():
+                opts["proxy"] = get_proxy()
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                data = ydl.extract_info(target, download=False)
+                items = []
+                entries = (data or {}).get("entries") or []
+                for entry in entries:
                     if not entry:
                         continue
                     vid = (entry.get("id") or "").strip()
@@ -1189,29 +1204,17 @@ def yt_search():
                         disp_t = devanagari_to_roman(title) or title
                         META_CACHE[vid] = {"title": title, "author": author, "chapters": []}
                         items.append({"id": vid, "title": disp_t})
-            elif data.get("id") and data.get("_type") != "playlist" and len(str(data.get("id"))) == 11:
-                vid = str(data.get("id")).strip()
-                title = (data.get("title") or "YouTube Audio").strip()
-                disp_t = devanagari_to_roman(title) or title
-                META_CACHE[vid] = {"title": title, "author": "", "chapters": []}
-                items.append({"id": vid, "title": disp_t})
+                if items:
+                    _save_cache()
+                    LAST_LOG["playlist_items_found"] = len(items)
+                    LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
+                    return jsonify(items[:max_items])
+        except Exception as e:
+            print("Inprocess search warning:", e)
 
-        if items:
-            _save_cache()
-            LAST_LOG["playlist_items_found"] = len(items)
-            LAST_LOG["playlist_source"] = "ytdlp_flat"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(items[0]["id"],), daemon=True).start()
-            return jsonify(items[:max_items])
-
-        if is_url and vid_from_url:
-            return jsonify(build_single_video_items(vid_from_url))
-
-        return jsonify([])
-    except Exception as e:
-        print("Search Exception:", e)
-        if is_url and vid_from_url:
-            return jsonify(build_single_video_items(vid_from_url))
-        return jsonify([])
+    if is_url and vid_from_url:
+        return jsonify(build_single_video_items(vid_from_url))
+    return jsonify([])
 
 
 @app.route("/yt_stream")
