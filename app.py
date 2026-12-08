@@ -46,10 +46,14 @@ def _load_cache():
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    return data.get("meta", {}), data.get("streams", {})
+                    return (
+                        data.get("meta", {}),
+                        data.get("streams", {}),
+                        data.get("queue", [])
+                    )
     except Exception as e:
         print("Cache load warning:", e)
-    return {}, {}
+    return {}, {}, []
 
 
 def _save_cache():
@@ -57,13 +61,21 @@ def _save_cache():
         with CACHE_LOCK:
             tmp_path = CACHE_FILE + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump({"meta": META_CACHE, "streams": STREAM_URL_CACHE}, f, ensure_ascii=False)
+                json.dump(
+                    {
+                        "meta": META_CACHE,
+                        "streams": STREAM_URL_CACHE,
+                        "queue": LAST_QUEUE
+                    },
+                    f,
+                    ensure_ascii=False
+                )
             os.replace(tmp_path, CACHE_FILE)
     except Exception as e:
         print("Cache save warning:", e)
 
 
-META_CACHE, STREAM_URL_CACHE = _load_cache()
+META_CACHE, STREAM_URL_CACHE, LAST_QUEUE = _load_cache()
 
 
 def get_ytdlp_cmd():
@@ -165,8 +177,12 @@ LAST_LOG = {
     "cookie_lines_valid": 0,
     "status": "idle",
     "source_used": "",
+    "pipeline_mode": "",
+    "prefetched_next": "",
     "real_audio_started": False,
     "real_bytes_sent": 0,
+    "resolve_sec": 0.0,
+    "ffmpeg_sec": 0.0,
     "wait_seconds": 0.0,
     "error": ""
 }
@@ -521,7 +537,7 @@ def _store_chapter_entries(vid, author, chapters):
     return items
 
 
-# --- जलद समांतर मेटाडेटा व Chapters शोध (प्रॉक्सी + थेट दोन्ही मार्गांनी) ---
+# --- जलद समांतर मेटाडेटा व Chapters शोध ---
 def _meta_task_watch_html(vid, use_proxy=False):
     title, author, chapters, duration, got_full = "", "", [], 0, False
     seen, desc_texts = set(), []
@@ -832,7 +848,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. Deno JS Runtime + स्वतंत्र tv_samsung क्लायंटद्वारे जलद ऑडिओ लिंक काढणे ---
+# --- १. Deno JS Runtime + tv_samsung क्लायंटद्वारे ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
@@ -886,7 +902,6 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
     ck_path = ensure_cookie_file()
     js_runtimes, _, _ = detect_js_runtimes()
 
-    # एका वेळी फक्त एकच वेगवान क्लायंट (tv_samsung प्रथम) — तिन्ही एकत्र न तपासता वेळ वाचतो
     attempts = []
     if proxy and ck_path:
         attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung"]))
@@ -951,7 +966,7 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
     return "", True, "", {}, " | ".join(errs), attempt_logs
 
 
-def resolve_youtube_audio_url_fast(vid, force_refresh=False):
+def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=True):
     now = time.time()
     if not force_refresh:
         cached = STREAM_URL_CACHE.get(vid)
@@ -964,7 +979,7 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
             if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
                 return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
 
-        u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, update_last_log=True)
+        u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, update_last_log=update_last_log)
         if u:
             STREAM_URL_CACHE[vid] = {
                 "url": u,
@@ -976,11 +991,38 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
             _save_cache()
             return u, use_p, tag, hdrs
 
-        LAST_LOG["error"] = err
+        if update_last_log:
+            LAST_LOG["error"] = err
         return "", True, "", {}
 
 
-# --- २. अखंड Reconnect + अचूक Seek (-ss / -t) सह ffmpeg स्ट्रीमिंग ---
+# --- चालू गाणे सुरू होताच पुढच्या गाण्याची लिंक बॅकग्राउंडमध्ये तयार ठेवणे ---
+def _schedule_prefetch_next(current_id):
+    def _worker():
+        time.sleep(4.0)
+        try:
+            if current_id not in LAST_QUEUE:
+                return
+            idx = LAST_QUEUE.index(current_id)
+            if idx + 1 >= len(LAST_QUEUE):
+                LAST_LOG["prefetched_next"] = "end_of_queue"
+                return
+            next_id = LAST_QUEUE[idx + 1]
+            curr_base = current_id.split("__ch__")[0] if "__ch__" in current_id else current_id
+            next_base = next_id.split("__ch__")[0] if "__ch__" in next_id else next_id
+            if next_base == curr_base:
+                LAST_LOG["prefetched_next"] = f"same_video_cached:{next_base}"
+                return
+            LAST_LOG["prefetched_next"] = f"fetching:{next_base}"
+            u, _, _, _ = resolve_youtube_audio_url_fast(next_base, force_refresh=False, update_last_log=False)
+            LAST_LOG["prefetched_next"] = f"ready:{next_base}" if u else f"failed:{next_base}"
+        except Exception as e:
+            print("Prefetch next warning:", e)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# --- २. जलद Probe + अखंड Reconnect + अचूक Seek (-ss / -t) सह ffmpeg स्ट्रीमिंग ---
 def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end, abort_ev):
     proxy = get_proxy() if use_proxy else ""
     ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -989,6 +1031,9 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
     if proxy.startswith("http://") or not proxy:
         cmd = [
             "ffmpeg", "-loglevel", "error",
+            "-probesize", "131072",
+            "-analyzeduration", "1000000",
+            "-fflags", "+nobuffer",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_on_network_error", "1",
@@ -1036,7 +1081,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
             except Exception:
                 pass
 
-        return ff_proc.stdout, cleanup_ff
+        return ff_proc.stdout, cleanup_ff, "ffmpeg_http_direct"
 
     if not is_hls and ch_start == 0 and ch_end == 0:
         ff_cmd = [
@@ -1078,7 +1123,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
             except Exception:
                 pass
 
-        return ff_proc.stdout, cleanup_direct
+        return ff_proc.stdout, cleanup_direct, "python_proxy_pipe"
 
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
@@ -1114,7 +1159,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
             except Exception:
                 pass
 
-    return ff_proc.stdout, cleanup_pipe
+    return ff_proc.stdout, cleanup_pipe, "ytdlp_pipe_backup"
 
 
 # --- वेब रूट्स ---
@@ -1126,7 +1171,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_deno_fast_chapters",
+        "mode": "youtube_deno_prefetch_fast_eof",
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
         "node_path": node_p,
@@ -1136,7 +1181,8 @@ def home():
         "cookies_configured": ck_count > 0,
         "cookie_lines_valid": ck_count,
         "cached_tracks": len(META_CACHE),
-        "cached_streams": len(STREAM_URL_CACHE)
+        "cached_streams": len(STREAM_URL_CACHE),
+        "queue_size": len(LAST_QUEUE)
     })
 
 
@@ -1294,18 +1340,29 @@ def yt_last_log():
     return jsonify(LAST_LOG)
 
 
+def _update_queue_and_prefetch_first(items):
+    if not items:
+        return
+    LAST_QUEUE[:] = [it["id"] for it in items]
+    _save_cache()
+    first_id = items[0]["id"]
+    first_base = first_id.split("__ch__")[0] if "__ch__" in first_id else first_id
+    threading.Thread(
+        target=resolve_youtube_audio_url_fast,
+        args=(first_base, False, False),
+        daemon=True
+    ).start()
+
+
 def build_single_video_items(vid):
     title, author = fetch_video_meta(vid, need_chapters=True)
     chapters = META_CACHE.get(vid, {}).get("chapters", [])
     LAST_LOG["chapters_found"] = len(chapters)
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
-    # बॅकग्राउंडमध्ये पहिल्या गाण्याची ऑडिओ लिंक आधीच तयार सुरू करा
-    threading.Thread(target=resolve_youtube_audio_url_fast, args=(vid,), daemon=True).start()
-
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
-        _save_cache()
+        _update_queue_and_prefetch_first(items)
         return items
 
     final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid})"
@@ -1316,8 +1373,9 @@ def build_single_video_items(vid):
         "chapters": chapters,
         "checked_full": META_CACHE.get(vid, {}).get("checked_full", False)
     }
-    _save_cache()
-    return [{"id": vid, "title": disp_title}]
+    items = [{"id": vid, "title": disp_title}]
+    _update_queue_and_prefetch_first(items)
+    return items
 
 
 @app.route("/yt_search")
@@ -1338,14 +1396,14 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(rss_items[0]["id"],), daemon=True).start()
+            _update_queue_and_prefetch_first(rss_items)
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(it_items[0]["id"],), daemon=True).start()
+            _update_queue_and_prefetch_first(it_items)
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
@@ -1376,10 +1434,9 @@ def yt_search():
                         META_CACHE[vid] = {"title": title, "author": author, "chapters": []}
                         items.append({"id": vid, "title": disp_t})
                 if items:
-                    _save_cache()
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
-                    threading.Thread(target=resolve_youtube_audio_url_fast, args=(items[0]["id"],), daemon=True).start()
+                    _update_queue_and_prefetch_first(items[:max_items])
                     return jsonify(items[:max_items])
         except Exception as e:
             print("Inprocess search warning:", e)
@@ -1403,9 +1460,11 @@ def yt_stream():
 
     if is_chapter:
         if raw_id not in META_CACHE:
-            m_disk, s_disk = _load_cache()
+            m_disk, s_disk, q_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
+            if q_disk and not LAST_QUEUE:
+                LAST_QUEUE[:] = q_disk
         if raw_id not in META_CACHE:
             fetch_video_meta(base_vid, need_chapters=True)
 
@@ -1426,9 +1485,11 @@ def yt_stream():
                 pass
     else:
         if raw_id not in META_CACHE:
-            m_disk, s_disk = _load_cache()
+            m_disk, s_disk, q_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
+            if q_disk and not LAST_QUEUE:
+                LAST_QUEUE[:] = q_disk
         raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
 
     _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
@@ -1440,8 +1501,12 @@ def yt_stream():
         "cookie_lines_valid": ck_count,
         "status": "resolving_url",
         "source_used": "",
+        "pipeline_mode": "",
+        "prefetched_next": "",
         "real_audio_started": False,
         "real_bytes_sent": 0,
+        "resolve_sec": 0.0,
+        "ffmpeg_sec": 0.0,
         "wait_seconds": 0.0,
         "error": ""
     })
@@ -1468,7 +1533,9 @@ def yt_stream():
             for attempt in range(2):
                 if abort_ev.is_set():
                     return
+                res_t0 = time.time()
                 audio_url, use_proxy, tag, hdrs = resolve_youtube_audio_url_fast(base_vid, force_refresh=(attempt == 1))
+                LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                 if not audio_url:
                     LAST_LOG["status"] = "url_resolve_failed"
@@ -1476,15 +1543,23 @@ def yt_stream():
 
                 LAST_LOG["source_used"] = tag
                 LAST_LOG["status"] = "opening_stream"
-                stdout_pipe, cleanup = stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, base_vid, ch_start, ch_end, abort_ev)
+                ff_t0 = time.time()
+                stdout_pipe, cleanup, pipe_mode = stream_audio_pipeline(
+                    audio_url, use_proxy, tag, hdrs, base_vid, ch_start, ch_end, abort_ev
+                )
+                LAST_LOG["pipeline_mode"] = pipe_mode
                 try:
                     first_chunk = stdout_pipe.read(2048)
                     if first_chunk:
+                        LAST_LOG["ffmpeg_sec"] = round(time.time() - ff_t0, 2)
                         LAST_LOG["real_audio_started"] = True
                         LAST_LOG["status"] = "streaming_audio"
                         LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                         LAST_LOG["real_bytes_sent"] += len(first_chunk)
                         out_q.put(first_chunk)
+
+                        # चालू गाणे सुरू होताच पुढच्या गाण्याची ऑडिओ लिंक बॅकग्राउंडमध्ये तयार करा
+                        _schedule_prefetch_next(raw_id)
 
                         while not abort_ev.is_set():
                             chunk = stdout_pipe.read(2048)
@@ -1531,6 +1606,7 @@ def yt_stream():
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
+        "Connection": "close",
         "icy-name": "Shiva Pure YouTube Audio"
     }
     return Response(stream_with_context(generate()), mimetype="audio/mpeg", headers=headers)
