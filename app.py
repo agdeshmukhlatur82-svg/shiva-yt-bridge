@@ -67,22 +67,50 @@ def get_ytdlp_cmd():
     return [sys.executable, "-m", "yt_dlp"]
 
 
+def _sanitize_netscape_cookies(raw_ck):
+    content = raw_ck.strip()
+    if "\t" not in content and not content.startswith("#"):
+        try:
+            decoded = base64.b64decode(content).decode("utf-8", errors="ignore")
+            if "youtube.com" in decoded:
+                content = decoded
+        except Exception:
+            pass
+
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    out_lines = ["# Netscape HTTP Cookie File"]
+    valid_count = 0
+
+    for raw_ln in content.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#") and not ln.startswith("#HttpOnly_"):
+            continue
+        if "\t" in ln:
+            parts = ln.split("\t")
+            if len(parts) >= 7:
+                out_lines.append("\t".join(parts[:6]) + "\t" + "\t".join(parts[6:]))
+                valid_count += 1
+                continue
+        parts = ln.split()
+        if len(parts) >= 7:
+            out_lines.append("\t".join(parts[:6]) + "\t" + " ".join(parts[6:]))
+            valid_count += 1
+
+    return "\n".join(out_lines) + "\n", valid_count
+
+
 def get_cookie_args():
     raw_ck = os.environ.get("YT_COOKIES", "").strip()
     if not raw_ck:
         return []
     try:
-        content = raw_ck
-        if "\t" not in raw_ck and not raw_ck.startswith("#"):
-            try:
-                decoded = base64.b64decode(raw_ck).decode("utf-8", errors="ignore")
-                if "\t" in decoded or "youtube.com" in decoded:
-                    content = decoded
-            except Exception:
-                pass
-        content = content.replace("\r\n", "\n")
+        clean_content, count = _sanitize_netscape_cookies(raw_ck)
+        if count == 0:
+            return []
         with open(COOKIE_FILE, "w", encoding="utf-8") as f:
-            f.write(content)
+            f.write(clean_content)
         return ["--cookies", COOKIE_FILE]
     except Exception as e:
         print("Cookie write warning:", e)
@@ -96,7 +124,8 @@ LAST_LOG = {
     "extracted_songs": [],
     "playlist_items_found": 0,
     "playlist_source": "",
-    "cookies_configured": bool(os.environ.get("YT_COOKIES", "").strip()),
+    "cookies_configured": False,
+    "cookie_lines_valid": 0,
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -587,10 +616,9 @@ def _task_ytdlp_meta(vid):
             "--no-warnings",
             "--no-check-certificates",
             "--skip-download",
-            "--extractor-args", "youtube:player_client=android_vr,ios",
+            "--extractor-args", "youtube:player_client=android_vr",
             "--dump-single-json",
             *get_proxy_args(),
-            *get_cookie_args(),
             f"https://www.youtube.com/watch?v={vid}"
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
@@ -895,6 +923,7 @@ def launch_yt_pipe(yt_args):
 # --- वेब रूट्स ---
 @app.route("/")
 def home():
+    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
@@ -902,7 +931,8 @@ def home():
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
-        "cookies_configured": bool(os.environ.get("YT_COOKIES", "").strip()),
+        "cookies_configured": ck_count > 0,
+        "cookie_lines_valid": ck_count,
         "cached_tracks": len(META_CACHE)
     })
 
@@ -1081,9 +1111,8 @@ def yt_search():
         "--dump-single-json",
         "--no-warnings",
         "--no-check-certificates",
-        "--extractor-args", "youtube:player_client=android_vr,ios",
+        "--extractor-args", "youtube:player_client=android_vr",
         *get_proxy_args(),
-        *get_cookie_args(),
         "--playlist-end", str(max_items),
         target
     ]
@@ -1169,11 +1198,13 @@ def yt_stream():
 
     video_url = f"https://www.youtube.com/watch?v={base_vid}"
     cookie_args = get_cookie_args()
+    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
 
     LAST_LOG.update({
         "vid": raw_id,
         "song_title": raw_title,
         "cookies_configured": bool(cookie_args),
+        "cookie_lines_valid": ck_count,
         "status": "connecting",
         "source_used": "",
         "real_audio_started": False,
@@ -1199,27 +1230,29 @@ def yt_stream():
         proxy_args = get_proxy_args()
 
         strategies = []
+        # १. कुकीज फक्त समर्थित क्लायंट्सना (tv, web_safari, web) द्या
         if cookie_args:
             strategies.append((
-                "youtube_cookies_web",
-                ["--extractor-args", "youtube:player_client=web,mweb", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
-                9.5
+                "youtube_cookies_tv_web",
+                ["--extractor-args", "youtube:player_client=tv,web_safari,web", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
+                14.0
             ))
 
+        # २. मोबाइल क्लायंट्स (android_vr / ios) कुकीजशिवाय प्रॉक्सीद्वारे चालवा
         strategies.append((
-            "youtube_android_vr",
-            ["--extractor-args", "youtube:player_client=android_vr", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
-            9.0
+            "youtube_proxy_android_vr",
+            ["--extractor-args", "youtube:player_client=android_vr", *proxy_args, "-f", "bestaudio/best", *sec_args, video_url],
+            8.5
         ))
         strategies.append((
-            "youtube_ios",
-            ["--extractor-args", "youtube:player_client=ios", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
-            9.0
+            "youtube_proxy_ios",
+            ["--extractor-args", "youtube:player_client=ios", *proxy_args, "-f", "bestaudio/best", *sec_args, video_url],
+            8.5
         ))
         strategies.append((
             "youtube_direct_android_vr",
-            ["--extractor-args", "youtube:player_client=android_vr", *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
-            7.5
+            ["--extractor-args", "youtube:player_client=android_vr", "-f", "bestaudio/best", *sec_args, video_url],
+            6.5
         ))
 
         try:
@@ -1286,12 +1319,12 @@ def yt_stream():
 
             while True:
                 try:
-                    chunk = out_q.get(timeout=1.2)
+                    chunk = out_q.get(timeout=1.5)
                     if chunk is None:
                         break
                     yield chunk
                 except queue.Empty:
-                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 12:
+                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 10:
                         keepalive_count += 1
                         yield VALID_SILENT_MP3
         finally:
