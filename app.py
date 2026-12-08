@@ -72,6 +72,32 @@ def get_ytdlp_cmd():
     return [sys.executable, "-m", "yt_dlp"]
 
 
+def detect_js_runtimes():
+    deno_path = shutil.which("deno")
+    if not deno_path:
+        cand = os.path.join(os.path.dirname(sys.executable), "deno")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            deno_path = cand
+    if not deno_path:
+        try:
+            import deno as deno_pkg
+            finder = getattr(deno_pkg, "find_deno_bin", None)
+            if callable(finder):
+                found = finder()
+                if found and os.path.isfile(found):
+                    deno_path = found
+        except Exception:
+            pass
+
+    node_path = shutil.which("node")
+    runtimes = {}
+    if deno_path:
+        runtimes["deno"] = {"path": deno_path}
+    if node_path:
+        runtimes["node"] = {"path": node_path}
+    return runtimes, deno_path or "", node_path or ""
+
+
 def _sanitize_netscape_cookies(raw_ck):
     content = raw_ck.strip()
     if "\t" not in content and not content.startswith("#"):
@@ -222,7 +248,7 @@ def is_invalid_yt_title(title):
     return False
 
 
-# --- OLED स्क्रीनवर स्वच्छ इंग्रजी अक्षरे दिसण्यासाठी देवनागरी -> रोमन रूपांतरण ---
+# --- OLED स्क्रीनवर स्वच्छ इंग्रजी अक्षरे दिसण्यासाठी देवनागरी ते रोमन रूपांतरण ---
 def _transliterate_word(word):
     vowels = {
         "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
@@ -712,75 +738,82 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. इन-मेमरी yt_dlp द्वारे सर्वात वेगवान क्लायंट (web_safari / tv) मधून ऑडिओ लिंक काढणे ---
-def _pick_audio_url_from_ydl_info(info):
+# --- १. Deno JS Runtime + tv_samsung / visionos द्वारे जलद ऑडिओ लिंक काढणे ---
+def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
-        return ""
+        return "", {}
 
+    base_headers = info.get("http_headers") or {}
     fmts = info.get("formats") or []
     audio_only = []
     combined_with_audio = []
-    any_http = []
 
     for fmt in fmts:
         u = fmt.get("url") or ""
         if not u.startswith("http"):
             continue
-        any_http.append(fmt)
-        acodec = (fmt.get("acodec") or "unknown").lower()
-        vcodec = (fmt.get("vcodec") or "unknown").lower()
+        acodec = (fmt.get("acodec") or "none").lower()
+        vcodec = (fmt.get("vcodec") or "none").lower()
+        # फक्त स्टोरीबोर्ड इमेजेस (mhtml / sb0) वगळा
+        ext = (fmt.get("ext") or "").lower()
+        if ext == "mhtml" or (acodec == "none" and vcodec == "none"):
+            continue
+
+        hdrs = fmt.get("http_headers") or base_headers
         tbr = fmt.get("abr") or fmt.get("tbr") or 9999
 
         if vcodec == "none" and acodec != "none":
-            audio_only.append((tbr, u))
+            audio_only.append((tbr, u, hdrs))
         elif acodec != "none":
-            combined_with_audio.append((tbr, u))
+            combined_with_audio.append((tbr, u, hdrs))
 
     if audio_only:
         audio_only.sort(key=lambda x: x[0])
-        for tbr, u in audio_only:
+        for tbr, u, hdrs in audio_only:
             if tbr >= 48:
-                return u
-        return audio_only[0][1]
+                return u, hdrs
+        return audio_only[0][1], audio_only[0][2]
 
     if combined_with_audio:
         combined_with_audio.sort(key=lambda x: x[0])
-        return combined_with_audio[0][1]
+        return combined_with_audio[0][1], combined_with_audio[0][2]
 
     if isinstance(info.get("url"), str) and info["url"].startswith("http"):
-        return info["url"]
+        return info["url"], base_headers
 
-    if any_http:
-        return any_http[0]["url"]
-
-    return ""
+    return "", {}
 
 
-def _fetch_inprocess_ytdlp_audio(vid):
+def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
     if yt_dlp is None:
-        return "", True, "", "yt_dlp module missing"
+        return "", True, "", {}, "yt_dlp module missing", []
 
     video_url = f"https://www.youtube.com/watch?v={vid}"
     proxy = get_proxy()
     ck_path = ensure_cookie_file()
+    js_runtimes, _, _ = detect_js_runtimes()
 
-    # web_safari हे HLS ऑडिओ देते जे जड JS n-सिग्नेचर डिक्रिप्शन टाळून २-४ सेकंदांत उघडते
     attempts = []
     if proxy and ck_path:
-        attempts.append(("ydl_proxy_cookies_safari", proxy, ck_path, ["web_safari"]))
-        attempts.append(("ydl_proxy_cookies_tv", proxy, ck_path, ["tv"]))
-        attempts.append(("ydl_proxy_cookies_mweb", proxy, ck_path, ["mweb"]))
+        attempts.append(("proxy_cookies_tv_samsung", proxy, ck_path, ["tv_samsung", "tv", "web_embedded"]))
+        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
     elif ck_path:
-        attempts.append(("ydl_cookies_safari", None, ck_path, ["web_safari"]))
-        attempts.append(("ydl_cookies_tv", None, ck_path, ["tv"]))
+        attempts.append(("cookies_tv_samsung", None, ck_path, ["tv_samsung", "tv", "web_embedded"]))
+        attempts.append(("direct_visionos", None, None, ["visionos"]))
+    elif proxy:
+        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
 
-    if proxy:
-        attempts.append(("ydl_proxy_android_vr", proxy, None, ["android_vr"]))
-    attempts.append(("ydl_direct_android_vr", None, None, ["android_vr"]))
+    if not any(a[0] == "direct_visionos" for a in attempts):
+        attempts.append(("direct_visionos", None, None, ["visionos"]))
 
     errs = []
+    attempt_logs = []
+
     for tag, prx, ck, clients in attempts:
-        LAST_LOG["source_used"] = f"trying:{tag}"
+        if update_last_log:
+            LAST_LOG["source_used"] = f"trying:{tag}"
+        st_t0 = time.time()
+
         opts = {
             "format": "bestaudio[acodec^=mp4a]/bestaudio*/best*/best",
             "quiet": True,
@@ -790,11 +823,12 @@ def _fetch_inprocess_ytdlp_audio(vid):
             "socket_timeout": 8,
             "extractor_args": {
                 "youtube": {
-                    "player_client": clients,
-                    "player_skip": ["webpage", "configs"]
+                    "player_client": clients
                 }
             },
         }
+        if js_runtimes:
+            opts["js_runtimes"] = js_runtimes
         if prx:
             opts["proxy"] = prx
         if ck:
@@ -803,14 +837,21 @@ def _fetch_inprocess_ytdlp_audio(vid):
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(video_url, download=False)
-                u = _pick_audio_url_from_ydl_info(info)
+                u, hdrs = _pick_audio_from_ydl_info(info)
+                elapsed = round(time.time() - st_t0, 2)
                 if u:
-                    return u, bool(prx), tag, ""
-                errs.append(f"[{tag}] empty url")
+                    attempt_logs.append({"client": tag, "ok": True, "sec": elapsed})
+                    return u, bool(prx), tag, hdrs, "", attempt_logs
+                err_msg = "no audio formats returned"
+                errs.append(f"[{tag}] {err_msg}")
+                attempt_logs.append({"client": tag, "ok": False, "sec": elapsed, "error": err_msg})
         except Exception as e:
-            errs.append(f"[{tag}] {str(e)[:140]}")
+            elapsed = round(time.time() - st_t0, 2)
+            err_msg = str(e).replace("\n", " ")[:180]
+            errs.append(f"[{tag}] {err_msg}")
+            attempt_logs.append({"client": tag, "ok": False, "sec": elapsed, "error": err_msg})
 
-    return "", True, "", " | ".join(errs)
+    return "", True, "", {}, " | ".join(errs), attempt_logs
 
 
 def resolve_youtube_audio_url_fast(vid, force_refresh=False):
@@ -818,37 +859,44 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False):
     if not force_refresh:
         cached = STREAM_URL_CACHE.get(vid)
         if cached and cached.get("url") and (now - cached.get("ts", 0) < 7200):
-            return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
+            return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
 
     with RESOLVE_LOCK:
         if not force_refresh:
             cached = STREAM_URL_CACHE.get(vid)
             if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
-                return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache")
+                return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
 
-        u, use_p, tag, err = _fetch_inprocess_ytdlp_audio(vid)
+        u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, update_last_log=True)
         if u:
-            STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "ts": time.time()}
+            STREAM_URL_CACHE[vid] = {
+                "url": u,
+                "use_proxy": use_p,
+                "tag": tag,
+                "headers": {"User-Agent": hdrs.get("User-Agent", "")} if isinstance(hdrs, dict) else {},
+                "ts": time.time()
+            }
             _save_cache()
-            return u, use_p, tag
+            return u, use_p, tag, hdrs
 
         LAST_LOG["error"] = err
-        return "", True, ""
+        return "", True, "", {}
 
 
-# --- २. थेट ffmpeg द्वारे ऑडिओ व Jukebox Chapters स्ट्रीम करणे (दुसरा yt-dlp प्रोसेस न चालवता) ---
-def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abort_ev):
+# --- २. थेट ffmpeg द्वारे ऑडिओ व Jukebox Chapters स्ट्रीम करणे ---
+def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end, abort_ev):
     proxy = get_proxy() if use_proxy else ""
+    ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     is_hls = ("m3u8" in audio_url.lower()) or ("manifest" in audio_url.lower())
 
-    # १. थेट ffmpeg HTTP/HLS Seek (०.५ सेकंदांत सुरू — Jukebox मधील सर्व १-९ गाण्यांसाठी अत्यंत वेगवान)
+    # १. थेट ffmpeg HTTP/HLS Seek (०.५-१ सेकंदात सुरू; Jukebox मधील सर्व १-९ गाण्यांसाठी जलद)
     if proxy.startswith("http://") or not proxy:
         cmd = [
             "ffmpeg", "-loglevel", "error",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "3",
-            "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "-user_agent", ua,
         ]
         if proxy.startswith("http://"):
             cmd.extend(["-http_proxy", proxy])
@@ -889,7 +937,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abor
 
         return ff_proc.stdout, cleanup_ff
 
-    # २. जर SOCKS प्रॉक्सी असेल आणि संपूर्ण गाणे (ch_start == 0) असेल तर Python Proxy Pipe वापरा
+    # २. जर SOCKS प्रॉक्सी असेल आणि संपूर्ण गाणे असेल तर Python Proxy Pipe
     if not is_hls and ch_start == 0 and ch_end == 0:
         ff_cmd = [
             "ffmpeg", "-loglevel", "error",
@@ -903,7 +951,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abor
             try:
                 req = urllib.request.Request(
                     audio_url,
-                    headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
+                    headers={"User-Agent": ua, "Accept": "*/*"}
                 )
                 with urlopen_yt(req, timeout=10.0, use_proxy=use_proxy) as resp:
                     while not abort_ev.is_set():
@@ -932,16 +980,19 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abor
 
         return ff_proc.stdout, cleanup_direct
 
-    # ३. बॅकअप yt-dlp पाइप
+    # ३. बॅकअप yt-dlp पाइप (JS runtime सह)
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
     cookie_args = get_cookie_args() if "cookies" in tag else []
-    client_name = "web_safari" if "safari" in tag else ("android_vr" if "android_vr" in tag else "tv")
+    client_arg = "visionos" if "visionos" in tag else "tv_samsung,tv,web_embedded"
+    _, deno_p, node_p = detect_js_runtimes()
+    js_args = ["--js-runtimes", f"deno:{deno_p}"] if deno_p else (["--js-runtimes", f"node:{node_p}"] if node_p else [])
 
     yt_cmd = [
         *get_ytdlp_cmd(),
         "--force-ipv4", "--no-progress", "--no-playlist", "--no-warnings", "--no-check-certificates",
-        "--extractor-args", f"youtube:player_client={client_name}",
+        *js_args,
+        "--extractor-args", f"youtube:player_client={client_arg}",
         *proxy_args, *cookie_args,
         "-f", "bestaudio*/best*/best", *sec_args,
         "-o", "-", f"https://www.youtube.com/watch?v={vid}"
@@ -971,10 +1022,15 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, vid, ch_start, ch_end, abor
 @app.route("/")
 def home():
     _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
+    _, deno_p, node_p = detect_js_runtimes()
+    ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_safari_tv_fast_seek",
+        "mode": "youtube_deno_tv_samsung_visionos",
+        "yt_dlp_version": ydl_ver,
+        "deno_path": deno_p,
+        "node_path": node_p,
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
@@ -982,6 +1038,36 @@ def home():
         "cookie_lines_valid": ck_count,
         "cached_tracks": len(META_CACHE),
         "cached_streams": len(STREAM_URL_CACHE)
+    })
+
+
+@app.route("/yt_test")
+def yt_test():
+    vid = request.args.get("v", "Jd70KwvL0Po").strip()
+    if "http" in vid:
+        parsed_v, _ = extract_youtube_ids(vid)
+        if parsed_v:
+            vid = parsed_v
+    t0 = time.time()
+    _, ck_count = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
+    _, deno_p, node_p = detect_js_runtimes()
+    ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
+
+    u, use_p, tag, _, err, attempt_logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
+    return jsonify({
+        "vid": vid,
+        "yt_dlp_version": ydl_ver,
+        "deno_path": deno_p,
+        "node_path": node_p,
+        "proxy_configured": bool(get_proxy()),
+        "cookie_lines_valid": ck_count,
+        "audio_url_found": bool(u),
+        "winner_client": tag,
+        "used_proxy": use_p,
+        "is_hls": ("m3u8" in u.lower() or "manifest" in u.lower()) if u else False,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "attempts": attempt_logs,
+        "error": err
     })
 
 
@@ -1106,9 +1192,6 @@ def build_single_video_items(vid):
     LAST_LOG["chapters_found"] = len(chapters)
     LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
 
-    # पहिली ऑडिओ लिंक बॅकग्राउंडमध्ये तयार ठेवा जेणेकरून गाणे त्वरित सुरू होईल
-    threading.Thread(target=resolve_youtube_audio_url_fast, args=(vid,), daemon=True).start()
-
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
         _save_cache()
@@ -1144,14 +1227,12 @@ def yt_search():
         if rss_items:
             LAST_LOG["playlist_items_found"] = len(rss_items)
             LAST_LOG["playlist_source"] = "youtube_rss"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(rss_items[0]["id"],), daemon=True).start()
             return jsonify(rss_items)
 
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
         if it_items:
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
-            threading.Thread(target=resolve_youtube_audio_url_fast, args=(it_items[0]["id"],), daemon=True).start()
             return jsonify(it_items)
 
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
@@ -1185,7 +1266,6 @@ def yt_search():
                     _save_cache()
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
-                    threading.Thread(target=resolve_youtube_audio_url_fast, args=(items[0]["id"],), daemon=True).start()
                     return jsonify(items[:max_items])
         except Exception as e:
             print("Inprocess search warning:", e)
@@ -1274,7 +1354,7 @@ def yt_stream():
             for attempt in range(2):
                 if abort_ev.is_set():
                     return
-                audio_url, use_proxy, tag = resolve_youtube_audio_url_fast(base_vid, force_refresh=(attempt == 1))
+                audio_url, use_proxy, tag, hdrs = resolve_youtube_audio_url_fast(base_vid, force_refresh=(attempt == 1))
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                 if not audio_url:
                     LAST_LOG["status"] = "url_resolve_failed"
@@ -1282,7 +1362,7 @@ def yt_stream():
 
                 LAST_LOG["source_used"] = tag
                 LAST_LOG["status"] = "opening_stream"
-                stdout_pipe, cleanup = stream_audio_pipeline(audio_url, use_proxy, tag, base_vid, ch_start, ch_end, abort_ev)
+                stdout_pipe, cleanup = stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, base_vid, ch_start, ch_end, abort_ev)
                 try:
                     first_chunk = stdout_pipe.read(2048)
                     if first_chunk:
