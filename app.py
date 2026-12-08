@@ -2,6 +2,7 @@ import os
 import sys
 import re
 import html
+import base64
 import uuid
 import asyncio
 import subprocess
@@ -25,6 +26,7 @@ except ImportError:
 app = Flask(__name__)
 
 CACHE_FILE = "/tmp/shiva_yt_only_cache.json"
+COOKIE_FILE = "/tmp/shiva_yt_cookies.txt"
 CACHE_LOCK = threading.Lock()
 TTS_JOBS = {}
 TTS_LOCK = threading.Lock()
@@ -65,6 +67,28 @@ def get_ytdlp_cmd():
     return [sys.executable, "-m", "yt_dlp"]
 
 
+def get_cookie_args():
+    raw_ck = os.environ.get("YT_COOKIES", "").strip()
+    if not raw_ck:
+        return []
+    try:
+        content = raw_ck
+        if "\t" not in raw_ck and not raw_ck.startswith("#"):
+            try:
+                decoded = base64.b64decode(raw_ck).decode("utf-8", errors="ignore")
+                if "\t" in decoded or "youtube.com" in decoded:
+                    content = decoded
+            except Exception:
+                pass
+        content = content.replace("\r\n", "\n")
+        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+            f.write(content)
+        return ["--cookies", COOKIE_FILE]
+    except Exception as e:
+        print("Cookie write warning:", e)
+        return []
+
+
 LAST_LOG = {
     "vid": "",
     "song_title": "",
@@ -72,6 +96,7 @@ LAST_LOG = {
     "extracted_songs": [],
     "playlist_items_found": 0,
     "playlist_source": "",
+    "cookies_configured": bool(os.environ.get("YT_COOKIES", "").strip()),
     "status": "idle",
     "source_used": "",
     "real_audio_started": False,
@@ -562,8 +587,10 @@ def _task_ytdlp_meta(vid):
             "--no-warnings",
             "--no-check-certificates",
             "--skip-download",
+            "--extractor-args", "youtube:player_client=android_vr,ios",
             "--dump-single-json",
             *get_proxy_args(),
+            *get_cookie_args(),
             f"https://www.youtube.com/watch?v={vid}"
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
@@ -775,7 +802,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- थेट YouTube पाइपलाइन (yt-dlp -> ffmpeg, सर्व प्रकारच्या प्रॉक्सीसह कार्यरत) ---
+# --- थेट YouTube पाइपलाइन (yt-dlp -> ffmpeg) ---
 def launch_yt_pipe(yt_args):
     yt_cmd = [
         *get_ytdlp_cmd(),
@@ -784,8 +811,8 @@ def launch_yt_pipe(yt_args):
         "--no-playlist",
         "--no-warnings",
         "--no-check-certificates",
-        "--socket-timeout", "12",
-        "--retries", "2",
+        "--socket-timeout", "10",
+        "--retries", "1",
         "--fragment-retries", "2",
         "-o", "-",
         *yt_args
@@ -875,6 +902,7 @@ def home():
         "tts_ready": edge_tts is not None,
         "tts_voice": "mr-IN-ManoharNeural",
         "proxy_configured": bool(get_proxy()),
+        "cookies_configured": bool(os.environ.get("YT_COOKIES", "").strip()),
         "cached_tracks": len(META_CACHE)
     })
 
@@ -1027,11 +1055,9 @@ def yt_search():
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
-    # १. सिंगल व्हिडिओ किंवा Jukebox लिंक
     if is_url and vid_from_url and not plist_from_url:
         return jsonify(build_single_video_items(vid_from_url))
 
-    # २. YouTube प्लेलिस्ट लिंक
     if is_url and plist_from_url:
         rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
         if rss_items:
@@ -1045,7 +1071,6 @@ def yt_search():
             LAST_LOG["playlist_source"] = "youtube_innertube"
             return jsonify(it_items)
 
-    # ३. मजकूर शोध (ytsearch10)
     target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
     max_items = 25 if is_url else 10
 
@@ -1056,7 +1081,9 @@ def yt_search():
         "--dump-single-json",
         "--no-warnings",
         "--no-check-certificates",
+        "--extractor-args", "youtube:player_client=android_vr,ios",
         *get_proxy_args(),
+        *get_cookie_args(),
         "--playlist-end", str(max_items),
         target
     ]
@@ -1141,10 +1168,12 @@ def yt_stream():
         raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
 
     video_url = f"https://www.youtube.com/watch?v={base_vid}"
+    cookie_args = get_cookie_args()
 
     LAST_LOG.update({
         "vid": raw_id,
         "song_title": raw_title,
+        "cookies_configured": bool(cookie_args),
         "status": "connecting",
         "source_used": "",
         "real_audio_started": False,
@@ -1167,24 +1196,30 @@ def yt_stream():
             return
 
         sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if (is_chapter and ch_end > ch_start) else []
+        proxy_args = get_proxy_args()
 
         strategies = []
-        if get_proxy():
+        if cookie_args:
             strategies.append((
-                "youtube_proxy_auto",
-                [*get_proxy_args(), "-f", "bestaudio/best", *sec_args, video_url],
-                9.0
-            ))
-            strategies.append((
-                "youtube_proxy_tv_mweb",
-                ["--extractor-args", "youtube:player_client=tv,mweb,web_safari", *get_proxy_args(), "-f", "bestaudio/best", *sec_args, video_url],
-                9.0
+                "youtube_cookies_web",
+                ["--extractor-args", "youtube:player_client=web,mweb", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
+                9.5
             ))
 
         strategies.append((
-            "youtube_direct_auto",
-            ["-f", "bestaudio/best", *sec_args, video_url],
-            8.0
+            "youtube_android_vr",
+            ["--extractor-args", "youtube:player_client=android_vr", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
+            9.0
+        ))
+        strategies.append((
+            "youtube_ios",
+            ["--extractor-args", "youtube:player_client=ios", *proxy_args, *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
+            9.0
+        ))
+        strategies.append((
+            "youtube_direct_android_vr",
+            ["--extractor-args", "youtube:player_client=android_vr", *cookie_args, "-f", "bestaudio/best", *sec_args, video_url],
+            7.5
         ))
 
         try:
@@ -1251,12 +1286,12 @@ def yt_stream():
 
             while True:
                 try:
-                    chunk = out_q.get(timeout=0.85)
+                    chunk = out_q.get(timeout=1.2)
                     if chunk is None:
                         break
                     yield chunk
                 except queue.Empty:
-                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 10:
+                    if not LAST_LOG["real_audio_started"] and VALID_SILENT_MP3 and keepalive_count < 12:
                         keepalive_count += 1
                         yield VALID_SILENT_MP3
         finally:
