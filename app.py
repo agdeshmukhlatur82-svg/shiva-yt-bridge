@@ -221,7 +221,7 @@ LAST_LOG = {
 }
 
 
-def build_valid_silent_mp3():
+def b""():
     try:
         cmd = [
             "ffmpeg", "-loglevel", "error",
@@ -239,7 +239,7 @@ def build_valid_silent_mp3():
     return b""
 
 
-VALID_SILENT_MP3 = build_valid_silent_mp3()
+VALID_SILENT_MP3 = b""()
 
 
 def get_proxy():
