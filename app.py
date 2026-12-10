@@ -3,6 +3,7 @@ import sys
 import re
 import html
 import base64
+import hashlib
 import uuid
 import asyncio
 import subprocess
@@ -30,13 +31,28 @@ except ImportError:
 
 app = Flask(__name__)
 
-CACHE_FILE = "/tmp/shiva_yt_only_cache.json"
-COOKIE_FILE = "/tmp/shiva_yt_cookies.txt"
+# Termux किंवा Linux सर्व्हरचा तात्पुरता फोल्डर आपोआप ओळखा
+TMP_DIR = "/data/data/com.termux/files/usr/tmp" if os.path.isdir("/data/data/com.termux/files/usr/tmp") else "/tmp"
+CACHE_FILE = os.path.join(TMP_DIR, "shiva_yt_only_cache.json")
+COOKIE_FILE = os.path.join(TMP_DIR, "shiva_yt_cookies.txt")
+PREBUF_DIR = os.path.join(TMP_DIR, "shiva_prebuf")
+os.makedirs(PREBUF_DIR, exist_ok=True)
+
 CACHE_LOCK = threading.Lock()
 RESOLVE_LOCK = threading.Lock()
+COOKIE_LOCK = threading.Lock()
+PREBUF_LOCK = threading.Lock()
 TTS_JOBS = {}
 TTS_LOCK = threading.Lock()
 
+PREBUF_STATE = {
+    "target_id": "",
+    "status": "idle",   # idle | building | ready | failed
+    "proc": None,
+    "cancel_ev": threading.Event()
+}
+
+_WRITTEN_COOKIE_HASH = ""
 _MARATHI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 _AUTH_COOKIE_NAMES = {
     "LOGIN_INFO", "SAPISID", "SID", "HSID", "SSID", "APISID",
@@ -155,19 +171,24 @@ def _sanitize_netscape_cookies(raw_ck):
 
 
 def ensure_cookie_file():
+    global _WRITTEN_COOKIE_HASH
     raw_ck = os.environ.get("YT_COOKIES", "").strip()
     if not raw_ck:
         return ""
-    try:
-        clean_content, count, _ = _sanitize_netscape_cookies(raw_ck)
-        if count == 0:
+    with COOKIE_LOCK:
+        try:
+            clean_content, count, _ = _sanitize_netscape_cookies(raw_ck)
+            if count == 0:
+                return ""
+            ck_hash = hashlib.sha256(clean_content.encode("utf-8")).hexdigest()
+            if (not os.path.exists(COOKIE_FILE)) or (_WRITTEN_COOKIE_HASH != ck_hash):
+                with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+                    f.write(clean_content)
+                _WRITTEN_COOKIE_HASH = ck_hash
+            return COOKIE_FILE
+        except Exception as e:
+            print("Cookie write warning:", e)
             return ""
-        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
-            f.write(clean_content)
-        return COOKIE_FILE
-    except Exception as e:
-        print("Cookie write warning:", e)
-        return ""
 
 
 def get_cookie_args():
@@ -867,7 +888,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. Deno JS Runtime + Proxy Retry व Direct-Cookies पर्यायासह ऑडिओ लिंक काढणे ---
+# --- १. ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
@@ -923,24 +944,22 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
 
     attempts = []
     if proxy and ck_path:
-        attempts.append(("proxy_cookies_tv_1", proxy, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("proxy_cookies_mweb", proxy, ck_path, ["mweb"]))
-        attempts.append(("proxy_cookies_tv_2", proxy, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("direct_cookies_tv", None, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
+        attempts.append(("proxy_cookies_default", proxy, ck_path, None))
+        attempts.append(("proxy_cookies_tv_safari", proxy, ck_path, ["tv_samsung", "web_safari"]))
     elif ck_path:
-        attempts.append(("direct_cookies_tv", None, ck_path, ["tv_samsung", "tv"]))
-        attempts.append(("direct_cookies_mweb", None, ck_path, ["mweb"]))
+        attempts.append(("direct_cookies_default", None, ck_path, None))
+        attempts.append(("direct_cookies_tv_safari", None, ck_path, ["tv_samsung", "web_safari"]))
     elif proxy:
-        attempts.append(("proxy_visionos_1", proxy, None, ["visionos"]))
-        attempts.append(("proxy_visionos_2", proxy, None, ["visionos"]))
+        attempts.append(("proxy_default", proxy, None, None))
     else:
-        attempts.append(("direct_visionos", None, None, ["visionos"]))
+        attempts.append(("direct_default", None, None, None))
 
     errs = []
     attempt_logs = []
 
-    for tag, prx, ck, clients in attempts:
+    for idx, (tag, prx, ck, clients) in enumerate(attempts):
+        if idx > 0:
+            time.sleep(0.8)
         if update_last_log:
             LAST_LOG["source_used"] = f"trying:{tag}"
         st_t0 = time.time()
@@ -951,17 +970,14 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
             "no_warnings": True,
             "noplaylist": True,
             "nocheckcertificate": True,
-            "socket_timeout": 5,
+            "socket_timeout": 8,
             "retries": 0,
             "extractor_retries": 0,
             "fragment_retries": 0,
             "file_access_retries": 0,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": clients
-                }
-            },
         }
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
         if js_runtimes:
             opts["js_runtimes"] = js_runtimes
         if prx:
@@ -997,19 +1013,19 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
     if not force_refresh:
         cached = STREAM_URL_CACHE.get(vid)
         if cached and cached.get("url") and (now - cached.get("ts", 0) < 7200):
-            return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
+            return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {}), True
 
     acquired = RESOLVE_LOCK.acquire(timeout=22.0)
     if not acquired:
         if update_last_log:
             LAST_LOG["error"] = "resolver busy timeout (22s)"
-        return "", True, "", {}
+        return "", True, "", {}, False
 
     try:
         if not force_refresh:
             cached = STREAM_URL_CACHE.get(vid)
             if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
-                return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {})
+                return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {}), True
 
         u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, update_last_log=update_last_log)
         if u:
@@ -1021,19 +1037,71 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
                 "ts": time.time()
             }
             _save_cache()
-            return u, use_p, tag, hdrs
+            return u, use_p, tag, hdrs, False
 
         if update_last_log:
             LAST_LOG["error"] = err
-        return "", True, "", {}
+        return "", True, "", {}, False
     finally:
         RESOLVE_LOCK.release()
 
 
-# --- वेगळ्या व्हिडिओच्या प्लेलिस्टसाठी चालू गाणे सुरू झाल्यावर पुढील गाणे प्री-फेच करणे ---
-def _schedule_prefetch_next(current_id):
+# --- २. आगाऊ MP3 तयारी (Background Pre-Buffer Engine) ---
+def _prebuf_path(track_id):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)
+    return os.path.join(PREBUF_DIR, f"pre_{safe}.mp3")
+
+
+def _cleanup_prebuf_files(keep_ids):
+    keep_paths = {_prebuf_path(k) for k in keep_ids if k}
+    try:
+        for fn in os.listdir(PREBUF_DIR):
+            fp = os.path.join(PREBUF_DIR, fn)
+            if fp not in keep_paths:
+                try:
+                    os.remove(fp)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _cancel_active_prebuf(keep_ids=None):
+    with PREBUF_LOCK:
+        PREBUF_STATE["cancel_ev"].set()
+        proc = PREBUF_STATE.get("proc")
+        if proc:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        PREBUF_STATE["proc"] = None
+        if keep_ids is not None:
+            _cleanup_prebuf_files(keep_ids)
+
+
+def _get_track_segment(raw_id):
+    is_ch = "__ch__" in raw_id
+    base_vid = raw_id.split("__ch__")[0] if is_ch else raw_id
+    if not is_ch:
+        return base_vid, 0, 0
+    cached = META_CACHE.get(raw_id)
+    if cached:
+        return base_vid, cached.get("start", 0), cached.get("end", 0)
+    try:
+        ch_idx = int(raw_id.split("__ch__")[1])
+        ch_list = META_CACHE.get(base_vid, {}).get("chapters", [])
+        if 0 <= ch_idx < len(ch_list):
+            return base_vid, ch_list[ch_idx].get("start", 0), ch_list[ch_idx].get("end", 0)
+    except Exception:
+        pass
+    return base_vid, 0, 0
+
+
+def _schedule_prebuffer_next(current_id):
     def _worker():
-        time.sleep(6.0)
+        time.sleep(2.5)
         try:
             if current_id not in LAST_QUEUE:
                 return
@@ -1042,24 +1110,101 @@ def _schedule_prefetch_next(current_id):
                 LAST_LOG["prefetched_next"] = "end_of_queue"
                 return
             next_id = LAST_QUEUE[idx + 1]
-            curr_base = current_id.split("__ch__")[0] if "__ch__" in current_id else current_id
-            next_base = next_id.split("__ch__")[0] if "__ch__" in next_id else next_id
-            if next_base == curr_base:
-                LAST_LOG["prefetched_next"] = f"same_video_cached:{next_base}"
+            final_mp3 = _prebuf_path(next_id)
+            if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) > 4096:
+                LAST_LOG["prefetched_next"] = f"ready:{next_id}"
                 return
-            if next_base in STREAM_URL_CACHE and (time.time() - STREAM_URL_CACHE[next_base].get("ts", 0) < 7200):
-                LAST_LOG["prefetched_next"] = f"already_cached:{next_base}"
+
+            _cancel_active_prebuf(keep_ids={current_id, next_id})
+            cancel_ev = threading.Event()
+            with PREBUF_LOCK:
+                PREBUF_STATE["target_id"] = next_id
+                PREBUF_STATE["status"] = "building"
+                PREBUF_STATE["cancel_ev"] = cancel_ev
+
+            LAST_LOG["prefetched_next"] = f"building:{next_id}"
+            next_base, ch_start, ch_end = _get_track_segment(next_id)
+            audio_url, use_proxy, _, hdrs, _ = resolve_youtube_audio_url_fast(
+                next_base, force_refresh=False, update_last_log=False
+            )
+            if not audio_url or cancel_ev.is_set():
+                with PREBUF_LOCK:
+                    if PREBUF_STATE["target_id"] == next_id:
+                        PREBUF_STATE["status"] = "failed"
+                LAST_LOG["prefetched_next"] = f"url_failed:{next_id}"
                 return
-            LAST_LOG["prefetched_next"] = f"fetching:{next_base}"
-            u, _, _, _ = resolve_youtube_audio_url_fast(next_base, force_refresh=False, update_last_log=False)
-            LAST_LOG["prefetched_next"] = f"ready:{next_base}" if u else f"failed:{next_base}"
+
+            # पूर्ण व्हिडिओ खूप मोठा (१५ मिनिटांहून जास्त) असल्यास फक्त URL कॅश करा
+            seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
+            if seg_dur > 900:
+                with PREBUF_LOCK:
+                    if PREBUF_STATE["target_id"] == next_id:
+                        PREBUF_STATE["status"] = "idle"
+                LAST_LOG["prefetched_next"] = f"url_ready_long:{next_id}"
+                return
+
+            proxy = get_proxy() if use_proxy else ""
+            if proxy and not proxy.startswith("http://"):
+                with PREBUF_LOCK:
+                    if PREBUF_STATE["target_id"] == next_id:
+                        PREBUF_STATE["status"] = "idle"
+                LAST_LOG["prefetched_next"] = f"url_ready:{next_id}"
+                return
+
+            ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            part_mp3 = final_mp3 + ".part.mp3"
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_on_network_error", "1",
+                "-reconnect_delay_max", "5",
+                "-user_agent", ua,
+            ]
+            if proxy.startswith("http://"):
+                cmd.extend(["-http_proxy", proxy])
+            if ch_start > 0:
+                cmd.extend(["-ss", str(ch_start)])
+            cmd.extend(["-vn", "-sn", "-dn", "-i", audio_url])
+            if seg_dur > 0:
+                cmd.extend(["-t", str(seg_dur)])
+            cmd.extend([
+                "-vn", "-sn", "-dn",
+                "-ar", "44100", "-ac", "2", "-b:a", "64k",
+                "-write_xing", "0", "-id3v2_version", "0",
+                "-f", "mp3", part_mp3
+            ])
+
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with PREBUF_LOCK:
+                if cancel_ev.is_set():
+                    proc.kill()
+                    return
+                PREBUF_STATE["proc"] = proc
+
+            rc = proc.wait()
+            with PREBUF_LOCK:
+                PREBUF_STATE["proc"] = None
+                if not cancel_ev.is_set() and rc == 0 and os.path.isfile(part_mp3) and os.path.getsize(part_mp3) > 4096:
+                    os.replace(part_mp3, final_mp3)
+                    if PREBUF_STATE["target_id"] == next_id:
+                        PREBUF_STATE["status"] = "ready"
+                    LAST_LOG["prefetched_next"] = f"ready_mp3:{next_id}"
+                else:
+                    if PREBUF_STATE["target_id"] == next_id:
+                        PREBUF_STATE["status"] = "failed"
+                    try:
+                        if os.path.exists(part_mp3):
+                            os.remove(part_mp3)
+                    except Exception:
+                        pass
         except Exception as e:
-            print("Prefetch next warning:", e)
+            print("Prebuffer worker warning:", e)
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
-# --- २. जलद Probe + अखंड Reconnect + अचूक Seek (-ss / -t) सह ffmpeg स्ट्रीमिंग ---
+# --- ३. जलद Probe + अखंड Reconnect + अचूक Seek (-ss / -t) सह ffmpeg स्ट्रीमिंग ---
 def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end, abort_ev):
     proxy = get_proxy() if use_proxy else ""
     ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -1084,13 +1229,13 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
         if ch_start > 0:
             cmd.extend(["-ss", str(ch_start)])
 
-        cmd.extend(["-i", audio_url])
+        cmd.extend(["-vn", "-sn", "-dn", "-i", audio_url])
 
         if ch_end > ch_start:
             cmd.extend(["-t", str(ch_end - ch_start)])
 
         cmd.extend([
-            "-vn",
+            "-vn", "-sn", "-dn",
             "-ar", "44100",
             "-ac", "2",
             "-b:a", "64k",
@@ -1165,7 +1310,6 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
     sec_args = ["--download-sections", f"*{ch_start}-{ch_end}"] if ch_end > ch_start else (["--download-sections", f"*{ch_start}-inf"] if ch_start > 0 else [])
     proxy_args = get_proxy_args() if use_proxy else []
     cookie_args = get_cookie_args() if "cookies" in tag else []
-    client_arg = "visionos" if "visionos" in tag else ("mweb" if "mweb" in tag else "tv_samsung,tv")
     _, deno_p, node_p = detect_js_runtimes()
     js_args = ["--js-runtimes", f"deno:{deno_p}"] if deno_p else (["--js-runtimes", f"node:{node_p}"] if node_p else [])
 
@@ -1174,7 +1318,6 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
         "--force-ipv4", "--no-progress", "--no-playlist", "--no-warnings", "--no-check-certificates",
         "--retries", "0", "--extractor-retries", "0",
         *js_args,
-        "--extractor-args", f"youtube:player_client={client_arg}",
         *proxy_args, *cookie_args,
         "-f", "bestaudio*/best*/best", *sec_args,
         "-o", "-", f"https://www.youtube.com/watch?v={vid}"
@@ -1209,7 +1352,8 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_deno_retry_fallback",
+        "mode": "youtube_prebuffer_fast_transition",
+        "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
         "node_path": node_p,
@@ -1222,7 +1366,9 @@ def home():
         "has_auth_cookies": has_auth,
         "cached_tracks": len(META_CACHE),
         "cached_streams": len(STREAM_URL_CACHE),
-        "queue_size": len(LAST_QUEUE)
+        "queue_size": len(LAST_QUEUE),
+        "prebuf_target": PREBUF_STATE["target_id"],
+        "prebuf_status": PREBUF_STATE["status"]
     })
 
 
@@ -1393,6 +1539,7 @@ def _save_queue_only(items):
         return
     LAST_QUEUE[:] = [it["id"] for it in items]
     _save_cache()
+    _cancel_active_prebuf(keep_ids=set())
 
 
 def build_single_video_items(vid):
@@ -1554,6 +1701,48 @@ def yt_stream():
         "error": ""
     })
 
+    # --- जर या गाण्याची आगाऊ MP3 फाईल फोनवर तयार असेल (किंवा होत असेल) तर थेट तिथून वाजवा ---
+    ready_file = _prebuf_path(raw_id)
+    if PREBUF_STATE["target_id"] != raw_id and not os.path.isfile(ready_file):
+        _cancel_active_prebuf(keep_ids={raw_id})
+
+    if PREBUF_STATE["target_id"] == raw_id and PREBUF_STATE["status"] == "building":
+        wait_deadline = time.time() + 8.0
+        while time.time() < wait_deadline and PREBUF_STATE["status"] == "building":
+            time.sleep(0.25)
+
+    if os.path.isfile(ready_file) and os.path.getsize(ready_file) > 4096:
+        LAST_LOG.update({
+            "source_used": "local_prebuf",
+            "pipeline_mode": "prebuffered_mp3",
+            "real_audio_started": True,
+            "status": "streaming_audio",
+            "wait_seconds": 0.0
+        })
+        _schedule_prebuffer_next(raw_id)
+
+        def generate_from_file():
+            try:
+                with open(ready_file, "rb") as f:
+                    while True:
+                        chunk = f.read(4096)
+                        if not chunk:
+                            LAST_LOG["status"] = "finished"
+                            break
+                        LAST_LOG["real_bytes_sent"] += len(chunk)
+                        yield chunk
+            except Exception as e:
+                LAST_LOG["error"] = f"Prebuf read error: {str(e)[:150]}"
+
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "close",
+            "icy-name": "Shiva Pure YouTube Audio"
+        }
+        return Response(stream_with_context(generate_from_file()), mimetype="audio/mpeg", headers=headers)
+
+    # --- आगाऊ फाईल नसल्यास (पहिले गाणे) नेहमीच्या थेट पाइपलाइनने वाजवा ---
     out_q = queue.Queue(maxsize=64)
     abort_ev = threading.Event()
     done_ev = threading.Event()
@@ -1574,17 +1763,17 @@ def yt_stream():
                 LAST_LOG["error"] = f"Chapter metadata missing for {raw_id}"
                 return
 
-            for attempt in range(2):
+            force_ref = False
+            for _ in range(2):
                 if abort_ev.is_set():
                     return
                 res_t0 = time.time()
-                audio_url, use_proxy, tag, hdrs = resolve_youtube_audio_url_fast(base_vid, force_refresh=(attempt == 1))
+                audio_url, use_proxy, tag, hdrs, was_cached = resolve_youtube_audio_url_fast(
+                    base_vid, force_refresh=force_ref
+                )
                 LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                 if not audio_url:
-                    if attempt == 0 and (time.time() - t0 < 14.0):
-                        time.sleep(0.8)
-                        continue
                     LAST_LOG["status"] = "url_resolve_failed"
                     return
 
@@ -1605,7 +1794,8 @@ def yt_stream():
                         LAST_LOG["real_bytes_sent"] += len(first_chunk)
                         out_q.put(first_chunk)
 
-                        _schedule_prefetch_next(raw_id)
+                        # पहिले गाणे वाजू लागताच पुढचे गाणे फोनच्या मेमरीत तयार सुरू करा
+                        _schedule_prebuffer_next(raw_id)
 
                         while not abort_ev.is_set():
                             chunk = stdout_pipe.read(2048)
@@ -1620,6 +1810,11 @@ def yt_stream():
                             LAST_LOG["error"] = f"[{tag}] empty audio stream"
                 finally:
                     cleanup()
+
+                if was_cached and not force_ref:
+                    force_ref = True
+                    continue
+                break
 
             LAST_LOG["status"] = "stream_failed"
         except Exception as e:
