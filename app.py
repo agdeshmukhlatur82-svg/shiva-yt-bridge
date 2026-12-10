@@ -1831,7 +1831,7 @@ def yt_stream():
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
             "Connection": "close",
-            "icy-name": "Shiva Pure YouTube Audio"
+            "X-Audio-Type": "Shiva Pure YouTube Audio"
         }
         if exact_size is not None:
             headers["Content-Length"] = str(exact_size)
@@ -1947,7 +1947,7 @@ def yt_stream():
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
         "Connection": "close",
-        "icy-name": "Shiva Pure YouTube Audio"
+        "X-Audio-Type": "Shiva Pure YouTube Audio"
     }
     return Response(stream_with_context(generate()), mimetype="audio/mpeg", headers=headers)
 
