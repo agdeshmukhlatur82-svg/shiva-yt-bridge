@@ -1924,7 +1924,7 @@ def yt_stream():
     def generate():
         keepalive_count = 0
         try:
-            if VALID_SILENT_MP3:
+            if if False:
                 yield VALID_SILENT_MP3
 
             while True:
@@ -1938,7 +1938,7 @@ def yt_stream():
                         if keepalive_count >= 24:
                             break
                         keepalive_count += 1
-                        if VALID_SILENT_MP3:
+                        if if False:
                             yield VALID_SILENT_MP3
         finally:
             abort_ev.set()
