@@ -199,6 +199,8 @@ def get_cookie_args():
 LAST_LOG = {
     "vid": "",
     "song_title": "",
+    "seek_start": 0,
+    "seek_end": 0,
     "chapters_found": 0,
     "extracted_songs": [],
     "playlist_items_found": 0,
@@ -888,14 +890,15 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. जलद ऑडिओ लिंक काढणे (Termux वर direct_visionos ला प्राधान्य) ---
+# --- १. Seek-सक्षम (sidx सह m4a) ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
 
     base_headers = info.get("http_headers") or {}
     fmts = info.get("formats") or []
-    audio_only = []
+    m4a_audio = []
+    other_audio = []
     combined_with_audio = []
 
     for fmt in fmts:
@@ -905,27 +908,40 @@ def _pick_audio_from_ydl_info(info):
         acodec = (fmt.get("acodec") or "none").lower()
         vcodec = (fmt.get("vcodec") or "none").lower()
         ext = (fmt.get("ext") or "").lower()
+        proto = (fmt.get("protocol") or "").lower()
         if ext == "mhtml" or (acodec == "none" and vcodec == "none"):
             continue
 
         hdrs = fmt.get("http_headers") or base_headers
         tbr = fmt.get("abr") or fmt.get("tbr") or 9999
+        is_hls = "m3u8" in proto or "m3u8" in u.lower()
 
         if vcodec == "none" and acodec != "none":
-            audio_only.append((tbr, u, hdrs))
+            if (not is_hls) and ("mp4a" in acodec or ext == "m4a"):
+                m4a_audio.append((tbr, u, hdrs))
+            else:
+                other_audio.append((is_hls, tbr, u, hdrs))
         elif acodec != "none":
-            combined_with_audio.append((tbr, u, hdrs))
+            combined_with_audio.append((is_hls, tbr, u, hdrs))
 
-    if audio_only:
-        audio_only.sort(key=lambda x: x[0])
-        for tbr, u, hdrs in audio_only:
+    # प्रोग्रेसिव्ह m4a (itag 140) ला प्रथम प्राधान्य — यात sidx इंडेक्स असल्याने -ss अचूक काम करते
+    if m4a_audio:
+        m4a_audio.sort(key=lambda x: x[0])
+        for tbr, u, hdrs in m4a_audio:
             if tbr >= 48:
                 return u, hdrs
-        return audio_only[0][1], audio_only[0][2]
+        return m4a_audio[0][1], m4a_audio[0][2]
+
+    if other_audio:
+        other_audio.sort(key=lambda x: (x[0], x[1]))
+        for _, tbr, u, hdrs in other_audio:
+            if tbr >= 48:
+                return u, hdrs
+        return other_audio[0][2], other_audio[0][3]
 
     if combined_with_audio:
-        combined_with_audio.sort(key=lambda x: x[0])
-        return combined_with_audio[0][1], combined_with_audio[0][2]
+        combined_with_audio.sort(key=lambda x: (x[0], x[1]))
+        return combined_with_audio[0][2], combined_with_audio[0][3]
 
     if isinstance(info.get("url"), str) and info["url"].startswith("http"):
         return info["url"], base_headers
@@ -950,12 +966,12 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
         attempts.append(("direct_cookies_default", None, ck_path, None))
         attempts.append(("direct_cookies_tv_safari", None, ck_path, ["tv_samsung", "web_safari"]))
     elif proxy:
-        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
+        attempts.append(("proxy_android_vr", proxy, None, ["android_vr"]))
         attempts.append(("proxy_default", proxy, None, None))
     else:
-        # घरच्या Wi-Fi वर JS आव्हानाशिवाय वेगवान प्रतिसादासाठी visionos प्रथम वापरा
-        attempts.append(("direct_visionos", None, None, ["visionos"]))
+        # android_vr व tv_samsung हे प्रोग्रेसिव्ह m4a देतात, ज्यामुळे Jukebox मधील प्रत्येक गाणे अचूक वेळेवर सुरू होते
         attempts.append(("direct_android_vr", None, None, ["android_vr"]))
+        attempts.append(("direct_tv_samsung", None, None, ["tv_samsung"]))
         attempts.append(("direct_default", None, None, None))
 
     errs = []
@@ -969,7 +985,7 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
         st_t0 = time.time()
 
         opts = {
-            "format": "bestaudio[acodec^=mp4a]/bestaudio*/best*/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio*/best*/best",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -1016,7 +1032,13 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
     now = time.time()
     if not force_refresh:
         cached = STREAM_URL_CACHE.get(vid)
-        if cached and cached.get("url") and (now - cached.get("ts", 0) < 7200):
+        # जुन्या visionos कॅश URL टाळून ताजी seek-सक्षम लिंक घ्या
+        if (
+            cached
+            and cached.get("url")
+            and "visionos" not in cached.get("tag", "")
+            and (now - cached.get("ts", 0) < 7200)
+        ):
             return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {}), True
 
     acquired = RESOLVE_LOCK.acquire(timeout=22.0)
@@ -1028,7 +1050,12 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
     try:
         if not force_refresh:
             cached = STREAM_URL_CACHE.get(vid)
-            if cached and cached.get("url") and (time.time() - cached.get("ts", 0) < 7200):
+            if (
+                cached
+                and cached.get("url")
+                and "visionos" not in cached.get("tag", "")
+                and (time.time() - cached.get("ts", 0) < 7200)
+            ):
                 return cached["url"], cached.get("use_proxy", True), cached.get("tag", "cache"), cached.get("headers", {}), True
 
         u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, update_last_log=update_last_log)
@@ -1050,7 +1077,7 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
         RESOLVE_LOCK.release()
 
 
-# --- २. १६ KB होताच Ready होणारे आगाऊ MP3 बफरिंग (Streaming Pre-Buffer) ---
+# --- २. आगाऊ MP3 बफरिंग (Streaming Pre-Buffer) ---
 def _prebuf_path(track_id):
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)
     return os.path.join(PREBUF_DIR, f"pre_{safe}.mp3")
@@ -1108,7 +1135,6 @@ def _get_track_segment(raw_id):
 def _schedule_prebuffer_next(current_id):
     def _worker():
         time.sleep(2.0)
-        # जर सध्या वाजणाऱ्या गाण्याची फाईल अजून डाउनलोड होत असेल, तर ती पूर्ण होऊ द्या
         for _ in range(360):
             with PREBUF_LOCK:
                 same_active = (
@@ -1177,6 +1203,7 @@ def _schedule_prebuffer_next(current_id):
             ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             cmd = [
                 "ffmpeg", "-y", "-loglevel", "error",
+                "-seekable", "1",
                 "-probesize", "32768",
                 "-analyzeduration", "300000",
                 "-reconnect", "1",
@@ -1241,6 +1268,7 @@ def stream_audio_pipeline(audio_url, use_proxy, tag, hdrs, vid, ch_start, ch_end
     if proxy.startswith("http://") or not proxy:
         cmd = [
             "ffmpeg", "-loglevel", "error",
+            "-seekable", "1",
             "-probesize", "32768",
             "-analyzeduration", "300000",
             "-fflags", "+nobuffer",
@@ -1380,7 +1408,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_streaming_prebuffer_v2",
+        "mode": "youtube_accurate_seek_prebuf_v3",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1714,6 +1742,8 @@ def yt_stream():
     LAST_LOG.update({
         "vid": raw_id,
         "song_title": raw_title,
+        "seek_start": ch_start,
+        "seek_end": ch_end,
         "cookies_configured": ck_count > 0,
         "cookie_lines_valid": ck_count,
         "has_auth_cookies": has_auth,
@@ -1729,7 +1759,7 @@ def yt_stream():
         "error": ""
     })
 
-    # --- १६ KB होताच वाढत्या MP3 फाईलमधून शून्य सेकंदांत स्ट्रीमिंग करा ---
+    # --- आगाऊ MP3 फाईल तयार असल्यास Content-Length सह अखंड स्ट्रीमिंग करा ---
     ready_file = _prebuf_path(raw_id)
     if PREBUF_STATE["target_id"] != raw_id and not os.path.isfile(ready_file):
         _cancel_active_prebuf(keep_ids={raw_id})
@@ -1742,6 +1772,14 @@ def yt_stream():
             time.sleep(0.2)
 
     if os.path.isfile(ready_file) and os.path.getsize(ready_file) >= 8192:
+        with PREBUF_LOCK:
+            still_building = (
+                PREBUF_STATE["target_id"] == raw_id
+                and PREBUF_STATE["proc"] is not None
+                and PREBUF_STATE["proc"].poll() is None
+            )
+
+        exact_size = os.path.getsize(ready_file) if not still_building else None
         LAST_LOG.update({
             "source_used": "local_prebuf",
             "pipeline_mode": "prebuffered_mp3",
@@ -1754,6 +1792,18 @@ def yt_stream():
         def generate_from_file():
             try:
                 with open(ready_file, "rb") as f:
+                    if exact_size is not None:
+                        remaining = exact_size
+                        while remaining > 0:
+                            chunk = f.read(min(4096, remaining))
+                            if not chunk:
+                                break
+                            remaining -= len(chunk)
+                            LAST_LOG["real_bytes_sent"] += len(chunk)
+                            yield chunk
+                        LAST_LOG["status"] = "finished"
+                        return
+
                     empty_waits = 0
                     while True:
                         chunk = f.read(4096)
@@ -1783,6 +1833,9 @@ def yt_stream():
             "Connection": "close",
             "icy-name": "Shiva Pure YouTube Audio"
         }
+        if exact_size is not None:
+            headers["Content-Length"] = str(exact_size)
+
         return Response(stream_with_context(generate_from_file()), mimetype="audio/mpeg", headers=headers)
 
     # --- पहिले गाणे नेहमीच्या थेट पाइपलाइनने वाजवा ---
