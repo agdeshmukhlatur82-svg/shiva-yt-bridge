@@ -219,6 +219,27 @@ LAST_LOG = {
 }
 
 
+def build_keepalive_mp3():
+    try:
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", "0.4",
+            "-ar", "44100", "-ac", "2", "-b:a", "64k",
+            "-write_xing", "0", "-id3v2_version", "0",
+            "-f", "mp3", "pipe:1"
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=8)
+        if res.returncode == 0 and len(res.stdout) > 500:
+            return res.stdout
+    except Exception as e:
+        print("Keepalive MP3 gen warning:", e)
+    return b""
+
+
+KEEPALIVE_MP3 = build_keepalive_mp3()
+
+
 def get_proxy():
     return os.environ.get("YT_PROXY", "").strip()
 
@@ -1095,109 +1116,115 @@ def _download_track_to_disk(track_id, keep_ids=None, update_last_log=False):
     except Exception:
         pass
 
-    cancel_ev = threading.Event()
-    with PREBUF_LOCK:
-        PREBUF_STATE["target_id"] = track_id
-        PREBUF_STATE["status"] = "building"
-        PREBUF_STATE["cancel_ev"] = cancel_ev
-
     base_vid, ch_start, ch_end = _get_track_segment(track_id)
-    res_t0 = time.time()
-    audio_url, use_proxy, tag, hdrs, _ = resolve_youtube_audio_url_fast(
-        base_vid, force_refresh=False, update_last_log=update_last_log
-    )
-    if update_last_log:
-        LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
-        if tag:
-            LAST_LOG["source_used"] = tag
-
-    if not audio_url or cancel_ev.is_set():
-        with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
-                PREBUF_STATE["status"] = "failed"
-        return False
-
     seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
     if seg_dur > 1200:
-        with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
-                PREBUF_STATE["status"] = "idle"
         return False
 
-    proxy = get_proxy() if use_proxy else ""
-    if proxy and not proxy.startswith("http://"):
+    for attempt in range(2):
+        force_ref = (attempt == 1)
+        cancel_ev = threading.Event()
         with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
-                PREBUF_STATE["status"] = "idle"
-        return False
+            PREBUF_STATE["target_id"] = track_id
+            PREBUF_STATE["status"] = "building"
+            PREBUF_STATE["cancel_ev"] = cancel_ev
 
-    ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-probesize", "32768",
-        "-analyzeduration", "300000",
-        "-reconnect", "1",
-        "-reconnect_streamed", "1",
-        "-reconnect_on_network_error", "1",
-        "-reconnect_on_http_error", "4xx,5xx",
-        "-reconnect_delay_max", "5",
-        "-user_agent", ua,
-    ]
-    if proxy.startswith("http://"):
-        cmd.extend(["-http_proxy", proxy])
-    if ch_start > 0:
-        cmd.extend(["-ss", str(ch_start)])
-    cmd.extend(["-vn", "-sn", "-dn", "-i", audio_url])
-    if seg_dur > 0:
-        cmd.extend(["-t", str(seg_dur)])
-    cmd.extend([
-        "-vn", "-sn", "-dn",
-        "-ar", "44100", "-ac", "2", "-b:a", "64k",
-        "-write_xing", "0", "-id3v2_version", "0",
-        "-f", "mp3", final_mp3
-    ])
+        res_t0 = time.time()
+        audio_url, use_proxy, tag, hdrs, was_cached = resolve_youtube_audio_url_fast(
+            base_vid, force_refresh=force_ref, update_last_log=update_last_log
+        )
+        if update_last_log:
+            LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
+            if tag:
+                LAST_LOG["source_used"] = tag
 
-    ff_t0 = time.time()
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with PREBUF_LOCK:
-        if cancel_ev.is_set():
-            proc.kill()
+        if not audio_url or cancel_ev.is_set():
+            with PREBUF_LOCK:
+                if PREBUF_STATE["target_id"] == track_id:
+                    PREBUF_STATE["status"] = "failed"
             return False
-        PREBUF_STATE["proc"] = proc
 
-    def _monitor():
-        marked = False
-        while not cancel_ev.is_set():
-            if not marked and os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
-                marked = True
-                with PREBUF_LOCK:
-                    if PREBUF_STATE["target_id"] == track_id:
+        proxy = get_proxy() if use_proxy else ""
+        if proxy and not proxy.startswith("http://"):
+            with PREBUF_LOCK:
+                if PREBUF_STATE["target_id"] == track_id:
+                    PREBUF_STATE["status"] = "idle"
+            return False
+
+        ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-probesize", "32768",
+            "-analyzeduration", "300000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "4xx,5xx",
+            "-reconnect_delay_max", "5",
+            "-user_agent", ua,
+        ]
+        if proxy.startswith("http://"):
+            cmd.extend(["-http_proxy", proxy])
+        if ch_start > 0:
+            cmd.extend(["-ss", str(ch_start)])
+        cmd.extend(["-vn", "-sn", "-dn", "-i", audio_url])
+        if seg_dur > 0:
+            cmd.extend(["-t", str(seg_dur)])
+        cmd.extend([
+            "-vn", "-sn", "-dn",
+            "-ar", "44100", "-ac", "2", "-b:a", "64k",
+            "-write_xing", "0", "-id3v2_version", "0",
+            "-f", "mp3", final_mp3
+        ])
+
+        ff_t0 = time.time()
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with PREBUF_LOCK:
+            if cancel_ev.is_set():
+                proc.kill()
+                return False
+            PREBUF_STATE["proc"] = proc
+
+        def _monitor(p=proc, ev=cancel_ev, tid=track_id, mp3_p=final_mp3):
+            marked = False
+            while not ev.is_set():
+                if not marked and os.path.isfile(mp3_p) and os.path.getsize(mp3_p) >= 16384:
+                    marked = True
+                    with PREBUF_LOCK:
+                        if PREBUF_STATE["target_id"] == tid:
+                            PREBUF_STATE["status"] = "ready"
+                if p.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            with PREBUF_LOCK:
+                if PREBUF_STATE["target_id"] == tid:
+                    PREBUF_STATE["proc"] = None
+                    if not ev.is_set() and os.path.isfile(mp3_p) and os.path.getsize(mp3_p) >= 8192:
                         PREBUF_STATE["status"] = "ready"
+                    else:
+                        PREBUF_STATE["status"] = "failed"
+
+        threading.Thread(target=_monitor, daemon=True).start()
+
+        deadline = time.time() + 14.0
+        while time.time() < deadline and not cancel_ev.is_set():
+            if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
+                if update_last_log:
+                    LAST_LOG["ffmpeg_sec"] = round(time.time() - ff_t0, 2)
+                return True
             if proc.poll() is not None:
                 break
             time.sleep(0.2)
 
-        with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
-                PREBUF_STATE["proc"] = None
-                if not cancel_ev.is_set() and os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
-                    PREBUF_STATE["status"] = "ready"
-                else:
-                    PREBUF_STATE["status"] = "failed"
-
-    threading.Thread(target=_monitor, daemon=True).start()
-
-    deadline = time.time() + 14.0
-    while time.time() < deadline and not cancel_ev.is_set():
-        if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
-            if update_last_log:
-                LAST_LOG["ffmpeg_sec"] = round(time.time() - ff_t0, 2)
+        if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
             return True
-        if proc.poll() is not None:
-            break
-        time.sleep(0.2)
 
-    return os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192
+        # जर कॅश केलेल्या जुन्या लिंकवर ffmpeg लगेच अयशस्वी झाले, तर नवीन लिंक घेऊन पुन्हा प्रयत्न करा
+        if not was_cached or force_ref:
+            break
+
+    return False
 
 
 def _schedule_prebuffer_next(current_id):
@@ -1240,7 +1267,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_paced_disk_v4",
+        "mode": "youtube_paced_disk_v5",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1607,15 +1634,17 @@ def yt_stream():
 
     def generate():
         try:
-            # HTTP 200 हेडर लगेच गेल्यामुळे डिव्हाइस टाइमआउट न होता १६ KB तयार होईपर्यंत थांबेल
+            # पहिले गाणे तयार होईपर्यंत दर ०.७ सेकंदांनी छोटा कीप-अलाइव्ह तुकडा पाठवा जेणेकरून ESP32 टाइमआउट होऊन गाणे स्किप करणार नाही
             wait_start = time.time()
             while not dl_done_ev.is_set():
                 if os.path.isfile(ready_file) and os.path.getsize(ready_file) >= 16384:
                     break
-                if time.time() - wait_start > 18.0:
+                if time.time() - wait_start > 22.0:
                     break
+                if KEEPALIVE_MP3:
+                    yield KEEPALIVE_MP3
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
-                time.sleep(0.2)
+                time.sleep(0.7)
 
             if not (os.path.isfile(ready_file) and os.path.getsize(ready_file) >= 4096):
                 LAST_LOG["status"] = "stream_failed"
@@ -1658,14 +1687,7 @@ def yt_stream():
                         break
         except Exception as e:
             LAST_LOG["error"] = f"Disk read error: {str(e)[:150]}"
-        finally:
-            try:
-                if os.path.exists(ready_file):
-                    os.remove(ready_file)
-            except Exception:
-                pass
 
-    # HTTP 200 प्रतिसाद तात्काळ परत करा जेणेकरून गाणे स्किप होणार नाही
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
