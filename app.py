@@ -872,14 +872,15 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
     return items
 
 
-# --- १. जलद ऑडिओ लिंक काढणे ---
+# --- १. थेट (Non-HLS) पूर्ण ऑडिओ लिंक काढणे ---
 def _pick_audio_from_ydl_info(info):
     if not isinstance(info, dict):
         return "", {}
 
     base_headers = info.get("http_headers") or {}
     fmts = info.get("formats") or []
-    audio_only = []
+    direct_audio = []
+    hls_audio = []
     combined_with_audio = []
 
     for fmt in fmts:
@@ -889,27 +890,29 @@ def _pick_audio_from_ydl_info(info):
         acodec = (fmt.get("acodec") or "none").lower()
         vcodec = (fmt.get("vcodec") or "none").lower()
         ext = (fmt.get("ext") or "").lower()
+        proto = (fmt.get("protocol") or "").lower()
         if ext == "mhtml" or (acodec == "none" and vcodec == "none"):
             continue
 
         hdrs = fmt.get("http_headers") or base_headers
         tbr = fmt.get("abr") or fmt.get("tbr") or 9999
+        is_hls = ("m3u8" in proto) or ("m3u8" in u.lower()) or ("manifest" in u.lower())
 
         if vcodec == "none" and acodec != "none":
-            audio_only.append((tbr, u, hdrs))
-        elif acodec != "none":
+            if is_hls:
+                hls_audio.append((tbr, u, hdrs))
+            else:
+                direct_audio.append((tbr, u, hdrs))
+        elif acodec != "none" and not is_hls:
             combined_with_audio.append((tbr, u, hdrs))
 
-    if audio_only:
-        audio_only.sort(key=lambda x: x[0])
-        for tbr, u, hdrs in audio_only:
-            if tbr >= 48:
-                return u, hdrs
-        return audio_only[0][1], audio_only[0][2]
-
-    if combined_with_audio:
-        combined_with_audio.sort(key=lambda x: x[0])
-        return combined_with_audio[0][1], combined_with_audio[0][2]
+    for pool in (direct_audio, combined_with_audio, hls_audio):
+        if pool:
+            pool.sort(key=lambda x: x[0])
+            for tbr, u, hdrs in pool:
+                if tbr >= 48:
+                    return u, hdrs
+            return pool[0][1], pool[0][2]
 
     if isinstance(info.get("url"), str) and info["url"].startswith("http"):
         return info["url"], base_headers
@@ -934,25 +937,25 @@ def _fetch_inprocess_ytdlp_audio(vid, update_last_log=True):
         attempts.append(("direct_cookies_default", None, ck_path, None))
         attempts.append(("direct_cookies_tv_safari", None, ck_path, ["tv_samsung", "web_safari"]))
     elif proxy:
-        attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
+        attempts.append(("proxy_android_vr", proxy, None, ["android_vr"]))
         attempts.append(("proxy_default", proxy, None, None))
     else:
-        attempts.append(("direct_visionos", None, None, ["visionos"]))
         attempts.append(("direct_android_vr", None, None, ["android_vr"]))
         attempts.append(("direct_default", None, None, None))
+        attempts.append(("direct_visionos", None, None, ["visionos"]))
 
     errs = []
     attempt_logs = []
 
     for idx, (tag, prx, ck, clients) in enumerate(attempts):
         if idx > 0:
-            time.sleep(0.5)
+            time.sleep(0.4)
         if update_last_log:
             LAST_LOG["source_used"] = f"trying:{tag}"
         st_t0 = time.time()
 
         opts = {
-            "format": "bestaudio[acodec^=mp4a]/bestaudio*/best*/best",
+            "format": "bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio*/best*/best",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -1033,7 +1036,7 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=Tru
         RESOLVE_LOCK.release()
 
 
-# --- २. गाणी फोनवर पूर्ण वेगाने उतरवून अचूक Content-Length सह पाठवणे ---
+# --- २. गाणी पूर्ण फाईल म्हणून फोनवर उतरवून प्रत्यक्ष प्लेबॅक वेगाने पाठवणे ---
 def _prebuf_path(track_id):
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)
     return os.path.join(PREBUF_DIR, f"pre_{safe}.mp3")
@@ -1100,10 +1103,13 @@ def _get_track_segment(raw_id):
 def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
     final_mp3 = _prebuf_path(track_id)
     part_mp3 = _prebuf_part_path(track_id)
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
+    base_vid, ch_start, ch_end = _get_track_segment(track_id)
+    seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
+    min_expected = max(16384, int(seg_dur * 5500)) if (20 < seg_dur <= 1200) else 8192
+
+    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= min_expected:
         return True
 
-    # जर हेच गाणे आधीच डाउनलोड होत असेल तर ते पुन्हा रद्द करू नका
     with PREBUF_LOCK:
         if (
             PREBUF_STATE["target_id"] == track_id
@@ -1120,7 +1126,7 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             same_proc.wait(timeout=45)
         except Exception:
             pass
-        return os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192
+        return os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= min_expected
 
     _cancel_active_prebuf(keep_ids=keep_ids or {track_id})
     for p in (final_mp3, part_mp3):
@@ -1130,8 +1136,6 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
         except Exception:
             pass
 
-    base_vid, ch_start, ch_end = _get_track_segment(track_id)
-    seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
     if seg_dur > 1200:
         return False
 
@@ -1211,7 +1215,8 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             if PREBUF_STATE["target_id"] == track_id:
                 PREBUF_STATE["proc"] = None
 
-        if not cancel_ev.is_set() and os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 8192:
+        got_size = os.path.getsize(part_mp3) if os.path.isfile(part_mp3) else 0
+        if not cancel_ev.is_set() and got_size >= min_expected:
             try:
                 os.replace(part_mp3, final_mp3)
                 if update_last_log:
@@ -1223,11 +1228,18 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             except Exception:
                 pass
 
+        # अर्धवट उतरलेली फाईल साफ करा जेणेकरून पुन्हा पूर्ण प्रयत्न करता येईल
+        try:
+            if os.path.exists(part_mp3):
+                os.remove(part_mp3)
+        except Exception:
+            pass
+
         with PREBUF_LOCK:
             if PREBUF_STATE["target_id"] == track_id:
                 PREBUF_STATE["status"] = "failed"
 
-        if not was_cached or force_ref:
+        if force_ref:
             break
 
     return False
@@ -1237,7 +1249,7 @@ def _kickoff_prebuf_for_id(track_id, keep_ids=None, update_last_log=False):
     if not track_id:
         return
     final_mp3 = _prebuf_path(track_id)
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
+    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
         return
     with PREBUF_LOCK:
         if (
@@ -1260,7 +1272,6 @@ def _kickoff_prebuf_for_id(track_id, keep_ids=None, update_last_log=False):
 def _schedule_prebuffer_next(current_id):
     def _worker():
         time.sleep(1.0)
-        # सध्याचे गाणे पूर्ण डाउनलोड होईपर्यंत थांबा, नंतर पुढचे गाणे तयार करा
         for _ in range(180):
             with PREBUF_LOCK:
                 same_active = (
@@ -1298,7 +1309,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_instant_cbr_v7",
+        "mode": "youtube_realtime_paced_v8",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1649,14 +1660,12 @@ def yt_stream():
     final_mp3 = _prebuf_path(raw_id)
     part_mp3 = _prebuf_part_path(raw_id)
 
-    # जर ही फाईल आधीच तयार नसेल तर बॅकग्राउंडमध्ये डाउनलोड सुरू करा (कोणताही HTTP विलंब न करता)
-    if not (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192):
+    if not (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384):
         _kickoff_prebuf_for_id(raw_id, keep_ids={raw_id}, update_last_log=True)
 
-    # ६४ kbps CBR MP3 चा अचूक आकार मोजा जेणेकरून गाणे संपताच ESP32 पुढच्या गाण्यावर जाईल
     _, ch_start, ch_end = _get_track_segment(raw_id)
     seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
+    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
         exact_len = os.path.getsize(final_mp3)
         pipe_mode = "disk_exact_mp3"
     elif 0 < seg_dur <= 1200:
@@ -1680,10 +1689,10 @@ def yt_stream():
     def generate():
         sent_total = 0
         try:
-            # पहिले १६ KB तयार होईपर्यंत दर ०.६ सेकंदांनी कीप-अलाइव्ह पॅकेट पाठवा जेणेकरून ESP32 टाइमआउट होणार नाही
+            # पहिले १६ KB तयार होईपर्यंत दर ०.६ सेकंदांनी कीप-अलाइव्ह पॅकेट पाठवा
             wait_start = time.time()
             while time.time() - wait_start < 20.0:
-                if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192:
+                if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
                     break
                 if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 16384:
                     break
@@ -1698,15 +1707,16 @@ def yt_stream():
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
                 time.sleep(0.6)
 
-            cur_path = final_mp3 if (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192) else part_mp3
+            cur_path = final_mp3 if (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384) else part_mp3
             if not (os.path.isfile(cur_path) and os.path.getsize(cur_path) >= 4096):
                 LAST_LOG["status"] = "stream_failed"
                 if exact_len > 0 and sent_total < exact_len:
                     rem = exact_len - sent_total
                     while rem > 0:
-                        step = min(4096, rem)
+                        step = min(2048, rem)
                         yield _silent_pad(step)
                         rem -= step
+                        time.sleep(0.24)
                 return
 
             LAST_LOG.update({
@@ -1724,7 +1734,7 @@ def yt_stream():
                 while True:
                     if exact_len > 0 and sent_total >= exact_len:
                         break
-                    max_read = 4096 if exact_len == 0 else min(4096, exact_len - sent_total)
+                    max_read = 2048 if exact_len == 0 else min(2048, exact_len - sent_total)
                     chunk = f.read(max_read)
                     if chunk:
                         empty_waits = 0
@@ -1732,9 +1742,9 @@ def yt_stream():
                         sent_total += len(chunk)
                         LAST_LOG["real_bytes_sent"] = sent_total
                         yield chunk
-                        # पहिले २४ KB बफर भरण्यासाठी लगेच पाठवा, नंतर ESP32 रिसेट होऊ नये म्हणून स्थिर वेगाने पाठवा
-                        if sent_total > 24576:
-                            time.sleep(0.20)
+                        # पहिले १६ KB लगेच पाठवा, नंतर प्रत्यक्ष ऐकण्याच्या वेगाने (~8.5 KB/s) पाठवा जेणेकरून गाणे लवकर संपणार नाही
+                        if sent_total > 16384:
+                            time.sleep(0.24)
                     else:
                         if os.path.isfile(final_mp3) and cur_path != final_mp3:
                             f.close()
@@ -1756,21 +1766,20 @@ def yt_stream():
             finally:
                 f.close()
 
-            # जर Content-Length मधील शेवटचे काही बाइट्स शिल्लक असतील तर शांत MP3 फ्रेमने पूर्ण करा
             if exact_len > 0 and sent_total < exact_len:
                 rem = exact_len - sent_total
                 while rem > 0:
-                    step = min(4096, rem)
+                    step = min(2048, rem)
                     sent_total += step
                     LAST_LOG["real_bytes_sent"] = sent_total
                     yield _silent_pad(step)
                     rem -= step
+                    time.sleep(0.24)
 
             LAST_LOG["status"] = "finished"
         except Exception as e:
             LAST_LOG["error"] = f"Stream read error: {str(e)[:150]}"
 
-    # HTTP 200 हेडर आणि Content-Length तात्काळ पाठवा
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
