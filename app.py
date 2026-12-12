@@ -47,7 +47,9 @@ PREBUF_STATE = {
     "target_id": "",
     "status": "idle",   # idle | building | ready | failed
     "proc": None,
-    "cancel_ev": threading.Event()
+    "cancel_ev": threading.Event(),
+    "job_ts": 0.0,
+    "log_active": False
 }
 
 _WRITTEN_COOKIE_HASH = ""
@@ -67,11 +69,12 @@ def _load_cache():
                     return (
                         data.get("meta", {}),
                         data.get("streams", {}),
-                        data.get("queue", [])
+                        data.get("queue", []),
+                        data.get("full_items", [])
                     )
     except Exception as e:
         print("Cache load warning:", e)
-    return {}, {}, []
+    return {}, {}, [], []
 
 
 def _save_cache():
@@ -83,7 +86,8 @@ def _save_cache():
                     {
                         "meta": META_CACHE,
                         "streams": STREAM_URL_CACHE,
-                        "queue": LAST_QUEUE
+                        "queue": LAST_QUEUE,
+                        "full_items": LAST_FULL_ITEMS
                     },
                     f,
                     ensure_ascii=False
@@ -93,7 +97,7 @@ def _save_cache():
         print("Cache save warning:", e)
 
 
-META_CACHE, STREAM_URL_CACHE, LAST_QUEUE = _load_cache()
+META_CACHE, STREAM_URL_CACHE, LAST_QUEUE, LAST_FULL_ITEMS = _load_cache()
 
 
 def detect_js_runtimes():
@@ -189,6 +193,8 @@ LAST_LOG = {
     "extracted_songs": [],
     "playlist_items_found": 0,
     "playlist_source": "",
+    "total_songs_available": 0,
+    "batch_start": 1,
     "cookies_configured": False,
     "cookie_lines_valid": 0,
     "has_auth_cookies": False,
@@ -260,6 +266,26 @@ def extract_youtube_ids(url):
     vid = vid_match.group(1) if vid_match else ""
     plist = list_match.group(1) if list_match else ""
     return vid, plist
+
+
+def parse_query_and_offset(raw_q, start_arg=""):
+    start_num = 1
+    if start_arg and str(start_arg).strip().isdigit():
+        start_num = max(1, int(str(start_arg).strip()))
+
+    q = (raw_q or "").strip()
+    # फक्त "@11" किंवा "#11" टाकल्यास आधीच्याच यादीतील ११ पासूनची गाणी द्या
+    m_only = re.match(r"^[@#]\s*(\d+)$", q)
+    if m_only:
+        return "", max(1, int(m_only.group(1))), True
+
+    # लिंक किंवा शोध शब्दाच्या शेवटी "@11" किंवा "#11" असल्यास ते वेगळे काढा
+    m_suffix = re.search(r"(?:\s*[@#]\s*(\d+))$", q)
+    if m_suffix:
+        start_num = max(1, int(m_suffix.group(1)))
+        q = q[:m_suffix.start()].strip()
+
+    return q, start_num, False
 
 
 def is_invalid_yt_title(title):
@@ -544,7 +570,7 @@ def _finalize_chapters(chapters, total_duration=0):
 
 def _store_chapter_entries(vid, author, chapters):
     items = []
-    for idx, ch in enumerate(chapters[:25]):
+    for idx, ch in enumerate(chapters[:100]):
         ch_id = f"{vid}__ch__{idx}"
         ch_title = ch["title"]
         disp_title = devanagari_to_roman(ch_title) or ch_title
@@ -764,7 +790,7 @@ def fetch_video_meta(vid, need_chapters=False):
     return title, author
 
 
-# --- YouTube प्लेलिस्ट मधील सर्व व्हिडिओ काढण्याचे मार्ग ---
+# --- YouTube प्लेलिस्ट मधील १०० पर्यंत व्हिडिओ काढण्याचे मार्ग ---
 def fetch_playlist_items_from_rss(plist_id, max_items=25):
     items = []
     try:
@@ -826,7 +852,7 @@ def _walk_playlist_videos(node, out_list, seen_ids):
             _walk_playlist_videos(item, out_list, seen_ids)
 
 
-def fetch_playlist_items_from_innertube(plist_id, max_items=25):
+def fetch_playlist_items_from_innertube(plist_id, max_items=100):
     items = []
     try:
         api_url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
@@ -849,7 +875,7 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=25):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
         )
-        with urlopen_yt(req, timeout=6.0) as resp:
+        with urlopen_yt(req, timeout=7.0) as resp:
             yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             raw_items = []
             _walk_playlist_videos(yt_data, raw_items, set())
@@ -1078,7 +1104,7 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, skip_tags=None, upd
         RESOLVE_LOCK.release()
 
 
-# --- २. HLS-सुरक्षित ffmpeg डाउनलोड + तात्काळ डिस्क फ्लश ---
+# --- २. पहिल्या गाण्याचा Race Condition टाळून सुरक्षित प्री-बफरिंग ---
 def _prebuf_path(track_id):
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)
     return os.path.join(PREBUF_DIR, f"pre_{safe}.mp3")
@@ -1106,21 +1132,18 @@ def _cleanup_prebuf_files(keep_ids):
         pass
 
 
-def _cancel_active_prebuf(keep_ids=None):
-    with PREBUF_LOCK:
-        PREBUF_STATE["cancel_ev"].set()
-        proc = PREBUF_STATE.get("proc")
-        if proc:
-            try:
-                proc.kill()
-                proc.wait(timeout=1)
-            except Exception:
-                pass
-        PREBUF_STATE["proc"] = None
-        PREBUF_STATE["target_id"] = ""
-        PREBUF_STATE["status"] = "idle"
-        if keep_ids is not None:
-            _cleanup_prebuf_files(keep_ids)
+def _is_prebuf_active_locked(track_id):
+    if PREBUF_STATE["target_id"] != track_id or PREBUF_STATE["status"] != "building":
+        return False
+    proc = PREBUF_STATE.get("proc")
+    if proc is not None and proc.poll() is None:
+        return True
+    # लिंक शोधणे सुरू असताना (proc अजून None असले तरी) ३० सेकंदांपर्यंत ते काम चालूच माना
+    return (time.time() - PREBUF_STATE.get("job_ts", 0.0)) < 30.0
+
+
+def _should_log_for(cancel_ev):
+    return PREBUF_STATE["cancel_ev"] is cancel_ev and PREBUF_STATE["log_active"]
 
 
 def _get_track_segment(raw_id):
@@ -1142,31 +1165,9 @@ def _get_track_segment(raw_id):
     return base_vid, 0, 0
 
 
-def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
+def _run_prebuf_download(track_id, cancel_ev):
     final_mp3 = _prebuf_path(track_id)
     part_mp3 = _prebuf_part_path(track_id)
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
-        return True
-
-    with PREBUF_LOCK:
-        if (
-            PREBUF_STATE["target_id"] == track_id
-            and PREBUF_STATE["status"] == "building"
-            and PREBUF_STATE["proc"] is not None
-            and PREBUF_STATE["proc"].poll() is None
-        ):
-            same_proc = PREBUF_STATE["proc"]
-        else:
-            same_proc = None
-
-    if same_proc is not None:
-        try:
-            same_proc.wait(timeout=600)
-        except Exception:
-            pass
-        return os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 8192
-
-    _cancel_active_prebuf(keep_ids=keep_ids or {track_id})
     for p in (final_mp3, part_mp3):
         try:
             if os.path.exists(p):
@@ -1179,32 +1180,29 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
     failed_tags = set()
 
     for attempt in range(2):
+        if cancel_ev.is_set():
+            return False
         force_ref = (attempt == 1)
-        cancel_ev = threading.Event()
-        with PREBUF_LOCK:
-            PREBUF_STATE["target_id"] = track_id
-            PREBUF_STATE["status"] = "building"
-            PREBUF_STATE["cancel_ev"] = cancel_ev
 
         res_t0 = time.time()
         audio_url, use_proxy, tag, hdrs, _ = resolve_youtube_audio_url_fast(
-            base_vid, force_refresh=force_ref, skip_tags=failed_tags, update_last_log=update_last_log
+            base_vid, force_refresh=force_ref, skip_tags=failed_tags, update_last_log=_should_log_for(cancel_ev)
         )
-        if update_last_log:
+        if _should_log_for(cancel_ev):
             LAST_LOG["resolve_sec"] = round(time.time() - res_t0, 2)
             if tag:
                 LAST_LOG["source_used"] = tag
 
         if not audio_url or cancel_ev.is_set():
             with PREBUF_LOCK:
-                if PREBUF_STATE["target_id"] == track_id:
+                if PREBUF_STATE["cancel_ev"] is cancel_ev:
                     PREBUF_STATE["status"] = "failed"
             return False
 
         proxy = get_proxy() if use_proxy else ""
         if proxy and not proxy.startswith("http://"):
             with PREBUF_LOCK:
-                if PREBUF_STATE["target_id"] == track_id:
+                if PREBUF_STATE["cancel_ev"] is cancel_ev:
                     PREBUF_STATE["status"] = "idle"
             return False
 
@@ -1216,7 +1214,6 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             "-analyzeduration", "500000",
             "-user_agent", ua,
         ]
-        # फक्त साध्या HTTP ऑडिओसाठीच reconnect वापरा (HLS .m3u8 वर हे अडकते)
         if not is_hls:
             cmd.extend([
                 "-reconnect", "1",
@@ -1243,7 +1240,7 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
         ff_t0 = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with PREBUF_LOCK:
-            if cancel_ev.is_set():
+            if cancel_ev.is_set() or PREBUF_STATE["cancel_ev"] is not cancel_ev:
                 proc.kill()
                 return False
             PREBUF_STATE["proc"] = proc
@@ -1255,11 +1252,10 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
                 break
             cur_sz = os.path.getsize(part_mp3) if os.path.isfile(part_mp3) else 0
             elapsed_ff = time.time() - ff_t0
-            if not first_byte_logged and cur_sz >= 16384:
+            if not first_byte_logged and cur_sz >= 12288:
                 first_byte_logged = True
-                if update_last_log:
+                if _should_log_for(cancel_ev):
                     LAST_LOG["ffmpeg_sec"] = round(elapsed_ff, 2)
-            # १५ सेकंदांत एकही बाइट न आल्यास लिंक अडकली आहे — दुसऱ्या क्लायंटवर जा
             if cur_sz == 0 and elapsed_ff > 15.0:
                 stalled = True
                 try:
@@ -1273,7 +1269,7 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
                 except Exception:
                     pass
                 break
-            time.sleep(0.25)
+            time.sleep(0.2)
 
         err_txt = ""
         try:
@@ -1283,23 +1279,23 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             pass
 
         with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
+            if PREBUF_STATE["cancel_ev"] is cancel_ev:
                 PREBUF_STATE["proc"] = None
 
         got_size = os.path.getsize(part_mp3) if os.path.isfile(part_mp3) else 0
         if not cancel_ev.is_set() and got_size >= 8192:
             try:
                 os.replace(part_mp3, final_mp3)
-                if update_last_log and not first_byte_logged:
+                if _should_log_for(cancel_ev) and not first_byte_logged:
                     LAST_LOG["ffmpeg_sec"] = round(time.time() - ff_t0, 2)
                 with PREBUF_LOCK:
-                    if PREBUF_STATE["target_id"] == track_id:
+                    if PREBUF_STATE["cancel_ev"] is cancel_ev:
                         PREBUF_STATE["status"] = "ready"
                 return True
             except Exception:
                 pass
 
-        if update_last_log:
+        if _should_log_for(cancel_ev):
             if stalled:
                 LAST_LOG["error"] = f"ffmpeg stalled on {tag} (0 bytes in 15s)"
             elif err_txt:
@@ -1315,34 +1311,55 @@ def _download_complete_mp3(track_id, keep_ids=None, update_last_log=False):
             pass
 
         with PREBUF_LOCK:
-            if PREBUF_STATE["target_id"] == track_id:
+            if PREBUF_STATE["cancel_ev"] is cancel_ev:
                 PREBUF_STATE["status"] = "failed"
 
     return False
 
 
-def _kickoff_prebuf_for_id(track_id, keep_ids=None, update_last_log=False):
+def _start_prebuf_worker(track_id, keep_ids=None, update_last_log=False):
     if not track_id:
-        return
+        return False
     final_mp3 = _prebuf_path(track_id)
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
-        return
+    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 12288:
+        return True
+
     with PREBUF_LOCK:
-        if (
-            PREBUF_STATE["target_id"] == track_id
-            and PREBUF_STATE["status"] == "building"
-            and PREBUF_STATE["proc"] is not None
-            and PREBUF_STATE["proc"].poll() is None
-        ):
-            return
+        # हेच गाणे आधीच डाउनलोड होत असेल तर ते रद्द न करता चालू राहू द्या
+        if _is_prebuf_active_locked(track_id):
+            if update_last_log:
+                PREBUF_STATE["log_active"] = True
+            return True
+
+        PREBUF_STATE["cancel_ev"].set()
+        old_proc = PREBUF_STATE.get("proc")
+        if old_proc:
+            try:
+                old_proc.kill()
+                old_proc.wait(timeout=1)
+            except Exception:
+                pass
+
+        cancel_ev = threading.Event()
+        PREBUF_STATE["target_id"] = track_id
+        PREBUF_STATE["status"] = "building"
+        PREBUF_STATE["proc"] = None
+        PREBUF_STATE["cancel_ev"] = cancel_ev
+        PREBUF_STATE["job_ts"] = time.time()
+        PREBUF_STATE["log_active"] = bool(update_last_log)
+        _cleanup_prebuf_files(keep_ids or {track_id})
 
     def _worker():
         try:
-            _download_complete_mp3(track_id, keep_ids=keep_ids or {track_id}, update_last_log=update_last_log)
+            _run_prebuf_download(track_id, cancel_ev)
         except Exception as e:
-            print("Kickoff prebuf warning:", e)
+            print("Prebuf worker warning:", e)
+            with PREBUF_LOCK:
+                if PREBUF_STATE["cancel_ev"] is cancel_ev:
+                    PREBUF_STATE["status"] = "failed"
 
     threading.Thread(target=_worker, daemon=True).start()
+    return True
 
 
 def _schedule_prebuffer_next(current_id):
@@ -1350,16 +1367,14 @@ def _schedule_prebuffer_next(current_id):
         time.sleep(1.0)
         for _ in range(1200):
             with PREBUF_LOCK:
-                same_active = (
-                    PREBUF_STATE["target_id"] == current_id
-                    and PREBUF_STATE["proc"] is not None
-                    and PREBUF_STATE["proc"].poll() is None
-                )
+                same_active = _is_prebuf_active_locked(current_id)
             if not same_active:
                 break
             time.sleep(0.5)
 
         try:
+            if LAST_LOG.get("vid") != current_id:
+                return
             if current_id not in LAST_QUEUE:
                 return
             idx = LAST_QUEUE.index(current_id)
@@ -1368,7 +1383,15 @@ def _schedule_prebuffer_next(current_id):
                 return
             next_id = LAST_QUEUE[idx + 1]
             LAST_LOG["prefetched_next"] = f"building:{next_id}"
-            ok = _download_complete_mp3(next_id, keep_ids={current_id, next_id}, update_last_log=False)
+            _start_prebuf_worker(next_id, keep_ids={current_id, next_id}, update_last_log=False)
+            for _ in range(1200):
+                with PREBUF_LOCK:
+                    busy = _is_prebuf_active_locked(next_id)
+                    st = PREBUF_STATE["status"] if PREBUF_STATE["target_id"] == next_id else ""
+                if not busy:
+                    break
+                time.sleep(0.5)
+            ok = os.path.isfile(_prebuf_path(next_id)) and os.path.getsize(_prebuf_path(next_id)) >= 8192
             LAST_LOG["prefetched_next"] = f"ready_mp3:{next_id}" if ok else f"failed:{next_id}"
         except Exception as e:
             print("Prebuffer worker warning:", e)
@@ -1385,7 +1408,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_hls_safe_v10",
+        "mode": "youtube_batch_noskip_v11",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1400,6 +1423,7 @@ def home():
         "cached_tracks": len(META_CACHE),
         "cached_streams": len(STREAM_URL_CACHE),
         "queue_size": len(LAST_QUEUE),
+        "full_queue_size": len(LAST_FULL_ITEMS),
         "prebuf_target": PREBUF_STATE["target_id"],
         "prebuf_status": PREBUF_STATE["status"]
     })
@@ -1440,7 +1464,7 @@ def yt_test():
         "cookie_lines_valid": ck_count,
         "has_auth_cookies": has_auth,
         "chapters_found": len(chapters),
-        "extracted_songs": [c["title"] for c in chapters[:15]],
+        "extracted_songs": [c["title"] for c in chapters[:25]],
         "audio_url_found": bool(u),
         "winner_client": tag,
         "used_proxy": use_p,
@@ -1566,20 +1590,36 @@ def yt_last_log():
     return jsonify(LAST_LOG)
 
 
-def _save_queue_only(items):
-    if not items:
-        return
-    LAST_QUEUE[:] = [it["id"] for it in items]
+def _finalize_batch(full_items, start_num=1, save_full=True):
+    if not full_items:
+        return []
+    if save_full:
+        LAST_FULL_ITEMS[:] = full_items
+    total = len(full_items)
+    LAST_LOG["total_songs_available"] = total
+    LAST_LOG["batch_start"] = start_num
+
+    offset = max(0, start_num - 1)
+    if offset >= total:
+        offset = max(0, total - 10)
+
+    sliced = []
+    for idx, it in enumerate(full_items[offset:], start=offset + 1):
+        title_txt = it["title"]
+        if offset > 0 and not title_txt.startswith(f"{idx}."):
+            title_txt = f"{idx}. {title_txt}"
+        sliced.append({"id": it["id"], "title": title_txt})
+
+    LAST_QUEUE[:] = [it["id"] for it in sliced]
     _save_cache()
-    _cancel_active_prebuf(keep_ids=set())
-    _kickoff_prebuf_for_id(items[0]["id"], keep_ids={items[0]["id"]})
+    _start_prebuf_worker(sliced[0]["id"], keep_ids={sliced[0]["id"]}, update_last_log=False)
+    return sliced
 
 
-def build_single_video_items(vid):
+def build_single_video_items(vid, start_num=1):
     title, author = fetch_video_meta(vid, need_chapters=True)
     chapters = META_CACHE.get(vid, {}).get("chapters", [])
 
-    # जर HTML मधून Chapters मिळाले नाहीत तर yt-dlp मधून काढा (याने ऑडिओ लिंकही कॅश होईल)
     if len(chapters) < 2 and yt_dlp is not None:
         resolve_youtube_audio_url_fast(vid, force_refresh=False, update_last_log=False)
         chapters = META_CACHE.get(vid, {}).get("chapters", [])
@@ -1587,14 +1627,13 @@ def build_single_video_items(vid):
         author = META_CACHE.get(vid, {}).get("author", "") or author
 
     LAST_LOG["chapters_found"] = len(chapters)
-    LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:15]]
+    LAST_LOG["extracted_songs"] = [c["title"] for c in chapters[:25]]
     LAST_LOG["playlist_items_found"] = 0
     LAST_LOG["playlist_source"] = ""
 
     if len(chapters) >= 2:
         items = _store_chapter_entries(vid, author, chapters)
-        _save_queue_only(items)
-        return items
+        return _finalize_batch(items, start_num=start_num)
 
     final_title = title if not is_invalid_yt_title(title) else f"YouTube ({vid})"
     disp_title = devanagari_to_roman(final_title) or final_title
@@ -1606,40 +1645,51 @@ def build_single_video_items(vid):
         "checked_full": META_CACHE.get(vid, {}).get("checked_full", False)
     }
     items = [{"id": vid, "title": disp_title}]
-    _save_queue_only(items)
-    return items
+    return _finalize_batch(items, start_num=1)
 
 
 @app.route("/yt_search")
 def yt_search():
-    q = request.args.get("q", "").strip()
-    if not q:
+    raw_q = request.args.get("q", "").strip()
+    start_arg = request.args.get("start", "").strip()
+    if not raw_q:
         return jsonify([])
+
+    q, start_num, use_last_only = parse_query_and_offset(raw_q, start_arg)
+
+    # फक्त "@11" किंवा "@21" टाकल्यास आधीच्याच यादीतील पुढील गाणी द्या
+    if use_last_only:
+        if not LAST_FULL_ITEMS:
+            m_disk, s_disk, q_disk, f_disk = _load_cache()
+            META_CACHE.update(m_disk)
+            STREAM_URL_CACHE.update(s_disk)
+            if q_disk and not LAST_QUEUE:
+                LAST_QUEUE[:] = q_disk
+            if f_disk:
+                LAST_FULL_ITEMS[:] = f_disk
+        return jsonify(_finalize_batch(list(LAST_FULL_ITEMS), start_num=start_num, save_full=False))
 
     q_lower = q.lower()
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
     vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
 
     if is_url and vid_from_url and not plist_from_url:
-        return jsonify(build_single_video_items(vid_from_url))
+        return jsonify(build_single_video_items(vid_from_url, start_num=start_num))
 
     if is_url and plist_from_url:
-        rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
-        if rss_items:
-            LAST_LOG["playlist_items_found"] = len(rss_items)
-            LAST_LOG["playlist_source"] = "youtube_rss"
-            _save_queue_only(rss_items)
-            return jsonify(rss_items)
-
-        it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=25)
-        if it_items:
+        # Innertube मधून १०० पर्यंत गाणी मिळतात (RSS फक्त १५ च देते)
+        it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=100)
+        if it_items and (start_num <= len(it_items) or yt_dlp is None):
             LAST_LOG["playlist_items_found"] = len(it_items)
             LAST_LOG["playlist_source"] = "youtube_innertube"
-            _save_queue_only(it_items)
-            return jsonify(it_items)
+            return jsonify(_finalize_batch(it_items, start_num=start_num))
 
-    target = f"https://www.youtube.com/playlist?list={plist_from_url}" if (is_url and plist_from_url) else (q if is_url else f"ytsearch10:{q}")
-    max_items = 25 if is_url else 10
+    max_items = 100 if is_url else max(15, start_num + 10)
+    target = (
+        f"https://www.youtube.com/playlist?list={plist_from_url}"
+        if (is_url and plist_from_url)
+        else (q if is_url else f"ytsearch{min(30, max_items)}:{q}")
+    )
 
     if yt_dlp is not None:
         try:
@@ -1670,13 +1720,19 @@ def yt_search():
                 if items:
                     LAST_LOG["playlist_items_found"] = len(items)
                     LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
-                    _save_queue_only(items[:max_items])
-                    return jsonify(items[:max_items])
+                    return jsonify(_finalize_batch(items[:max_items], start_num=start_num))
         except Exception as e:
             print("Inprocess search warning:", e)
 
+    if is_url and plist_from_url:
+        rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
+        if rss_items:
+            LAST_LOG["playlist_items_found"] = len(rss_items)
+            LAST_LOG["playlist_source"] = "youtube_rss"
+            return jsonify(_finalize_batch(rss_items, start_num=start_num))
+
     if is_url and vid_from_url:
-        return jsonify(build_single_video_items(vid_from_url))
+        return jsonify(build_single_video_items(vid_from_url, start_num=start_num))
     return jsonify([])
 
 
@@ -1693,11 +1749,13 @@ def yt_stream():
 
     if is_chapter:
         if raw_id not in META_CACHE:
-            m_disk, s_disk, q_disk = _load_cache()
+            m_disk, s_disk, q_disk, f_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
             if q_disk and not LAST_QUEUE:
                 LAST_QUEUE[:] = q_disk
+            if f_disk and not LAST_FULL_ITEMS:
+                LAST_FULL_ITEMS[:] = f_disk
         if raw_id not in META_CACHE:
             fetch_video_meta(base_vid, need_chapters=True)
 
@@ -1714,11 +1772,13 @@ def yt_stream():
                 pass
     else:
         if raw_id not in META_CACHE:
-            m_disk, s_disk, q_disk = _load_cache()
+            m_disk, s_disk, q_disk, f_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
             if q_disk and not LAST_QUEUE:
                 LAST_QUEUE[:] = q_disk
+            if f_disk and not LAST_FULL_ITEMS:
+                LAST_FULL_ITEMS[:] = f_disk
         raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
 
     _, ck_count, has_auth = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
@@ -1745,16 +1805,16 @@ def yt_stream():
     final_mp3 = _prebuf_path(raw_id)
     part_mp3 = _prebuf_part_path(raw_id)
 
-    if not (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384):
-        _kickoff_prebuf_for_id(raw_id, keep_ids={raw_id}, update_last_log=True)
+    # आधीपासून याच गाण्याचे डाउनलोड सुरू असल्यास ते रद्द न करता थेट जोडले जाईल
+    _start_prebuf_worker(raw_id, keep_ids={raw_id}, update_last_log=True)
 
     _, ch_start, ch_end = _get_track_segment(raw_id)
     seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
-    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
+    if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 12288:
         exact_len = os.path.getsize(final_mp3)
         pipe_mode = "disk_exact_mp3"
     elif 0 < seg_dur <= 1200:
-        exact_len = int(seg_dur * 8000)
+        exact_len = int(seg_dur * 8000) + 24000
         pipe_mode = "cbr_exact_length_mp3"
     else:
         exact_len = 0
@@ -1774,13 +1834,31 @@ def yt_stream():
     def generate():
         sent_total = 0
         try:
-            # पहिले १६ KB तयार होईपर्यंत दर ०.६ सेकंदांनी कीप-अलाइव्ह पॅकेट पाठवा
+            already_ready = (
+                (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 12288)
+                or (os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 12288)
+            )
+
+            # गाणे तयार होईपर्यंत सुरुवातीला २ कीप-अलाइव्ह फ्रेम्स लगेच पाठवा जेणेकरून ESP32 बफर रिकामा पडून स्किप होणार नाही
+            if not already_ready and KEEPALIVE_MP3:
+                for _ in range(2):
+                    ka = KEEPALIVE_MP3
+                    if exact_len > 0 and sent_total + len(ka) > exact_len:
+                        ka = ka[:max(0, exact_len - sent_total)]
+                    if ka:
+                        sent_total += len(ka)
+                        LAST_LOG["real_bytes_sent"] = sent_total
+                        yield ka
+
             wait_start = time.time()
-            while time.time() - wait_start < 24.0:
-                if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384:
+            while time.time() - wait_start < 25.0:
+                if os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 12288:
                     break
-                if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 16384:
+                if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 12288:
                     break
+                with PREBUF_LOCK:
+                    if PREBUF_STATE["target_id"] == raw_id and PREBUF_STATE["status"] == "failed":
+                        break
                 if KEEPALIVE_MP3:
                     ka = KEEPALIVE_MP3
                     if exact_len > 0 and sent_total + len(ka) > exact_len:
@@ -1790,9 +1868,9 @@ def yt_stream():
                         LAST_LOG["real_bytes_sent"] = sent_total
                         yield ka
                 LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
-                time.sleep(0.6)
+                time.sleep(0.35)
 
-            cur_path = final_mp3 if (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 16384) else part_mp3
+            cur_path = final_mp3 if (os.path.isfile(final_mp3) and os.path.getsize(final_mp3) >= 12288) else part_mp3
             if not (os.path.isfile(cur_path) and os.path.getsize(cur_path) >= 4096):
                 LAST_LOG["status"] = "stream_failed"
                 return
@@ -1820,7 +1898,6 @@ def yt_stream():
                         sent_total += len(chunk)
                         LAST_LOG["real_bytes_sent"] = sent_total
                         yield chunk
-                        # पहिले २४ KB बफरसाठी लगेच पाठवा, नंतर सुरक्षित वेगाने (~12.8 KB/s) पाठवा
                         if sent_total > 24576:
                             time.sleep(0.16)
                     else:
@@ -1831,11 +1908,7 @@ def yt_stream():
                             f.seek(file_pos)
                             continue
                         with PREBUF_LOCK:
-                            still_writing = (
-                                PREBUF_STATE["target_id"] == raw_id
-                                and PREBUF_STATE["proc"] is not None
-                                and PREBUF_STATE["proc"].poll() is None
-                            )
+                            still_writing = _is_prebuf_active_locked(raw_id)
                         if still_writing and empty_waits < 160:
                             empty_waits += 1
                             time.sleep(0.25)
@@ -1844,7 +1917,6 @@ def yt_stream():
             finally:
                 f.close()
 
-            # गाणे पूर्ण झाल्यावर शिल्लक बाइट्स झटपट पूर्ण करा म्हणजे ESP32 पुढच्या ट्रॅकवर जाईल
             if exact_len > 0 and sent_total < exact_len:
                 rem = exact_len - sent_total
                 while rem > 0:
