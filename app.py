@@ -1040,9 +1040,10 @@ def _fetch_inprocess_ytdlp_audio(vid, skip_tags=None, update_last_log=True):
         attempts.append(("proxy_visionos", proxy, None, ["visionos"]))
         attempts.append(("proxy_default", proxy, None, None))
     else:
+        attempts.append(("direct_android_mweb", None, None, ["android", "mweb"]))
+        attempts.append(("direct_tv_safari", None, None, ["tv_samsung", "web_safari"]))
         attempts.append(("direct_visionos", None, None, ["visionos"]))
         attempts.append(("direct_default", None, None, None))
-        attempts.append(("direct_tv_safari", None, None, ["tv_samsung", "web_safari"]))
 
     errs = []
     attempt_logs = []
@@ -1327,7 +1328,7 @@ def _run_prebuf_download(track_id, cancel_ev):
                 first_byte_logged = True
                 if _should_log_for(cancel_ev):
                     LAST_LOG["ffmpeg_sec"] = round(elapsed_ff, 2)
-            if cur_sz == 0 and elapsed_ff > 25.0:
+            if cur_sz == 0 and elapsed_ff > 14.0:
                 stalled = True
                 try:
                     proc.kill()
@@ -1376,7 +1377,7 @@ def _run_prebuf_download(track_id, cancel_ev):
 
         if _should_log_for(cancel_ev):
             if stalled:
-                LAST_LOG["error"] = f"ffmpeg stalled on {tag} (0 bytes in 25s)"
+                LAST_LOG["error"] = f"ffmpeg stalled on {tag} (0 bytes in 14s)"
             elif got_size < min_bytes:
                 LAST_LOG["error"] = f"truncated on {tag} ({got_size}B < {min_bytes}B, rc={rc}) {err_txt}".strip()
             elif err_txt:
@@ -2006,18 +2007,8 @@ def yt_stream():
         try:
             already_ready = has_complete_disk or (os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 4096)
 
-            if not already_ready and KEEPALIVE_MP3:
-                for _ in range(2):
-                    ka = KEEPALIVE_MP3
-                    if exact_len > 0 and sent_total + len(ka) > exact_len:
-                        ka = ka[:max(0, exact_len - sent_total)]
-                    if ka:
-                        sent_total += len(ka)
-                        LAST_LOG["real_bytes_sent"] = sent_total
-                        yield ka
-
             wait_start = time.time()
-            while time.time() - wait_start < 35.0:
+            while time.time() - wait_start < 24.0:
                 if _is_complete_disk_mp3(raw_id):
                     break
                 if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 4096:
