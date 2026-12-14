@@ -70,11 +70,13 @@ def _load_cache():
                         data.get("meta", {}),
                         data.get("streams", {}),
                         data.get("queue", []),
-                        data.get("full_items", [])
+                        data.get("full_items", []),
+                        str(data.get("last_source_url", "") or ""),
+                        int(data.get("last_batch_start", 1) or 1)
                     )
     except Exception as e:
         print("Cache load warning:", e)
-    return {}, {}, [], []
+    return {}, {}, [], [], "", 1
 
 
 def _save_cache():
@@ -87,7 +89,9 @@ def _save_cache():
                         "meta": META_CACHE,
                         "streams": STREAM_URL_CACHE,
                         "queue": LAST_QUEUE,
-                        "full_items": LAST_FULL_ITEMS
+                        "full_items": LAST_FULL_ITEMS,
+                        "last_source_url": LAST_SOURCE_URL,
+                        "last_batch_start": LAST_BATCH_START
                     },
                     f,
                     ensure_ascii=False
@@ -97,7 +101,7 @@ def _save_cache():
         print("Cache save warning:", e)
 
 
-META_CACHE, STREAM_URL_CACHE, LAST_QUEUE, LAST_FULL_ITEMS = _load_cache()
+META_CACHE, STREAM_URL_CACHE, LAST_QUEUE, LAST_FULL_ITEMS, LAST_SOURCE_URL, LAST_BATCH_START = _load_cache()
 
 
 def detect_js_runtimes():
@@ -193,8 +197,9 @@ LAST_LOG = {
     "extracted_songs": [],
     "playlist_items_found": 0,
     "playlist_source": "",
+    "last_source_url": LAST_SOURCE_URL,
     "total_songs_available": 0,
-    "batch_start": 1,
+    "batch_start": LAST_BATCH_START,
     "cookies_configured": False,
     "cookie_lines_valid": 0,
     "has_auth_cookies": False,
@@ -270,20 +275,34 @@ def extract_youtube_ids(url):
 
 def parse_query_and_offset(raw_q, start_arg=""):
     start_num = 1
-    if start_arg and str(start_arg).strip().isdigit():
-        start_num = max(1, int(str(start_arg).strip()))
+    clean_start = (start_arg or "").translate(_MARATHI_DIGITS).strip()
+    if clean_start.isdigit():
+        start_num = max(1, int(clean_start))
 
     q = (raw_q or "").strip()
+    # @11, @२१, #11 किंवा #२१ ओळखण्यासाठी मराठी अंकांचे इंग्रजीत रूपांतर करा (मूळ URL अबाधित ठेवून)
+    q_norm = q.translate(_MARATHI_DIGITS).strip()
+
     # फक्त "@11" किंवा "#11" टाकल्यास आधीच्याच यादीतील ११ पासूनची गाणी द्या
-    m_only = re.match(r"^[@#]\s*(\d+)$", q)
+    m_only = re.match(r"^[@#]\s*(\d+)$", q_norm)
     if m_only:
         return "", max(1, int(m_only.group(1))), True
 
+    # "next 10", "next", "पुढचे 10", "पुढचे १०", "पुढील 10" टाकल्यास पुढील १० ट्रॅक्स द्या
+    if q_norm.lower() in ("next 10", "next", "next batch", "पुढचे 10", "पुढचे", "पुढील 10", "पुढील गाणी"):
+        next_start = (LAST_BATCH_START + 10) if (LAST_FULL_ITEMS or LAST_SOURCE_URL) else 1
+        return "", max(1, next_start), True
+
     # लिंक किंवा शोध शब्दाच्या शेवटी "@11" किंवा "#11" असल्यास ते वेगळे काढा
-    m_suffix = re.search(r"(?:\s*[@#]\s*(\d+))$", q)
+    m_suffix = re.search(r"(?:\s*[@#]\s*(\d+))$", q_norm)
     if m_suffix:
         start_num = max(1, int(m_suffix.group(1)))
-        q = q[:m_suffix.start()].strip()
+        # मूळ q मधून शेवटचा @/ भाग काढा जेणेकरून URL मधील केसिंग बदलणार नाही
+        m_orig_suf = re.search(r"(?:\s*[@#]\s*[\d०-९]+)$", q)
+        if m_orig_suf:
+            q = q[:m_orig_suf.start()].strip()
+        else:
+            q = q_norm[:m_suffix.start()].strip()
 
     return q, start_num, False
 
@@ -449,7 +468,7 @@ def cleanup_old_tts_jobs():
             del TTS_JOBS[k]
 
 
-# --- YouTube Chapters आणि मोठ्या व्हिडिओचे स्वयंचलित ८-मिनिटांचे भाग ---
+# --- YouTube Chapters आणि मोठ्या व्हिडिओचे स्वयंचलित ४-मिनिटांचे भाग ---
 def _parse_ts_to_sec(ts_str):
     parts = [int(p) for p in ts_str.translate(_MARATHI_DIGITS).replace(".", ":").strip().split(":")]
     if len(parts) == 3:
@@ -564,7 +583,7 @@ def _finalize_chapters(chapters, total_duration=0):
         elif total_duration > chapters[i].get("start", 0):
             chapters[i]["end"] = total_duration
         else:
-            chapters[i]["end"] = chapters[i].get("start", 0) + 420
+            chapters[i]["end"] = chapters[i].get("start", 0) + 240
     return chapters
 
 
@@ -579,22 +598,22 @@ def _store_chapter_entries(vid, author, chapters):
             "author": author,
             "base_vid": vid,
             "start": ch.get("start", 0),
-            "end": ch.get("end", 420)
+            "end": ch.get("end", 240)
         }
         items.append({"id": ch_id, "title": disp_title})
     return items
 
 
-def _make_virtual_parts(vid, title, author, total_duration, chunk_sec=480):
+def _make_virtual_parts(vid, title, author, total_duration, chunk_sec=240):
     base_title = (devanagari_to_roman(title) or title or f"YouTube {vid}").strip()
     if len(base_title) > 34:
         base_title = base_title[:34].strip()
     parts = []
     start = 0
     idx = 0
-    while start < total_duration and idx < 40:
+    while start < total_duration and idx < 80:
         end = min(start + chunk_sec, total_duration)
-        if 0 < (total_duration - end) < 45:
+        if 0 < (total_duration - end) < 35:
             end = total_duration
         mm, ss = divmod(start, 60)
         part_title = f"Part {idx + 1} ({mm:02d}:{ss:02d}) {base_title}"
@@ -1255,12 +1274,16 @@ def _run_prebuf_download(track_id, cancel_ev):
 
         is_hls = ("m3u8" in audio_url.lower()) or ("manifest" in audio_url.lower())
         ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        cmd = [
+        cmd = []
+        if shutil.which("nice"):
+            cmd.extend(["nice", "-n", "10"])
+        cmd.extend([
             "ffmpeg", "-y", "-loglevel", "error",
             "-probesize", "32768",
             "-analyzeduration", "500000",
+            "-rw_timeout", "15000000",
             "-user_agent", ua,
-        ]
+        ])
         if not is_hls:
             cmd.extend([
                 "-reconnect", "1",
@@ -1278,6 +1301,7 @@ def _run_prebuf_download(track_id, cancel_ev):
             cmd.extend(["-t", str(seg_dur)])
         cmd.extend([
             "-vn", "-sn", "-dn",
+            "-threads", "1",
             "-ar", "44100", "-ac", "2", "-b:a", "64k",
             "-write_xing", "0", "-id3v2_version", "0",
             "-flush_packets", "1",
@@ -1287,7 +1311,7 @@ def _run_prebuf_download(track_id, cancel_ev):
         ff_t0 = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with PREBUF_LOCK:
-            if cancel_ev.is_set() or PREBUF_STATE["cancel_ev"] is not cancel_ev:
+            if cancel_ev.is_set() or PREBUF_STATE["cancel_ev"] is cancel_ev:
                 proc.kill()
                 return False
             PREBUF_STATE["proc"] = proc
@@ -1419,13 +1443,16 @@ def _start_prebuf_worker(track_id, keep_ids=None, update_last_log=False):
 
 def _schedule_prebuffer_next(current_id):
     def _worker():
-        time.sleep(1.0)
+        time.sleep(2.0)
         for _ in range(1200):
             with PREBUF_LOCK:
                 same_active = _is_prebuf_active_locked(current_id)
             if not same_active:
                 break
             time.sleep(0.5)
+
+        # चालू ट्रॅकचे सुरुवातीचे बफरिंग स्थिर झाल्यावर 5 सेकंदांनी पुढचा भाग तयार करा
+        time.sleep(5.0)
 
         try:
             if LAST_LOG.get("vid") != current_id:
@@ -1462,7 +1489,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_auto_split_v12",
+        "mode": "youtube_auto_split_v12_1",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1476,6 +1503,8 @@ def home():
         "has_auth_cookies": has_auth,
         "cached_tracks": len(META_CACHE),
         "cached_streams": len(STREAM_URL_CACHE),
+        "last_source_url": LAST_SOURCE_URL,
+        "last_batch_start": LAST_BATCH_START,
         "queue_size": len(LAST_QUEUE),
         "full_queue_size": len(LAST_FULL_ITEMS),
         "prebuf_target": PREBUF_STATE["target_id"],
@@ -1642,21 +1671,33 @@ def tts_endpoint():
 
 @app.route("/yt_last_log")
 def yt_last_log():
+    LAST_LOG["last_source_url"] = LAST_SOURCE_URL
+    LAST_LOG["batch_start"] = LAST_BATCH_START
     return jsonify(LAST_LOG)
 
 
+def _remember_source_url(url):
+    global LAST_SOURCE_URL
+    if url:
+        LAST_SOURCE_URL = url.strip()
+        LAST_LOG["last_source_url"] = LAST_SOURCE_URL
+
+
 def _finalize_batch(full_items, start_num=1, save_full=True):
+    global LAST_BATCH_START
     if not full_items:
         return []
     if save_full:
         LAST_FULL_ITEMS[:] = full_items
     total = len(full_items)
     LAST_LOG["total_songs_available"] = total
-    LAST_LOG["batch_start"] = start_num
 
     offset = max(0, start_num - 1)
     if offset >= total:
         offset = max(0, total - 10)
+
+    LAST_BATCH_START = offset + 1
+    LAST_LOG["batch_start"] = LAST_BATCH_START
 
     sliced = []
     for idx, it in enumerate(full_items[offset:], start=offset + 1):
@@ -1692,9 +1733,9 @@ def build_single_video_items(vid, start_num=1):
         items = _store_chapter_entries(vid, author, chapters)
         return _finalize_batch(items, start_num=start_num)
 
-    # १२ मिनिटांपेक्षा मोठ्या पण Timestamps नसलेल्या ज्यूकबॉक्सचे आपोआप ८-८ मिनिटांचे भाग करा
-    if duration > 720:
-        items, v_parts = _make_virtual_parts(vid, title, author, duration, chunk_sec=480)
+    # ६ मिनिटांपेक्षा मोठ्या पण Timestamps नसलेल्या ज्यूकबॉक्सचे आपोआप ४-४ मिनिटांचे भाग करा (Redmi 4A वर अखंड प्लेबॅकसाठी)
+    if duration > 360:
+        items, v_parts = _make_virtual_parts(vid, title, author, duration, chunk_sec=240)
         META_CACHE.setdefault(vid, {})["chapters"] = v_parts
         _save_cache()
         LAST_LOG["chapters_found"] = len(v_parts)
@@ -1716,8 +1757,75 @@ def build_single_video_items(vid, start_num=1):
     return _finalize_batch(items, start_num=1)
 
 
+def _search_url_internal(q, start_num=1):
+    _remember_source_url(q)
+    vid_from_url, plist_from_url = extract_youtube_ids(q)
+
+    if vid_from_url and not plist_from_url:
+        return build_single_video_items(vid_from_url, start_num=start_num)
+
+    if plist_from_url:
+        it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=100)
+        if it_items and (start_num <= len(it_items) or yt_dlp is None):
+            LAST_LOG["playlist_items_found"] = len(it_items)
+            LAST_LOG["playlist_source"] = "youtube_innertube"
+            return _finalize_batch(it_items, start_num=start_num)
+
+    max_items = 100
+    target = (
+        f"https://www.youtube.com/playlist?list={plist_from_url}"
+        if plist_from_url
+        else q
+    )
+
+    if yt_dlp is not None:
+        try:
+            opts = {
+                "extract_flat": True,
+                "quiet": True,
+                "no_warnings": True,
+                "retries": 0,
+                "playlistend": max_items,
+            }
+            if get_proxy():
+                opts["proxy"] = get_proxy()
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                data = ydl.extract_info(target, download=False)
+                items = []
+                entries = (data or {}).get("entries") or []
+                for entry in entries:
+                    if not entry:
+                        continue
+                    vid = (entry.get("id") or "").strip()
+                    title = (entry.get("title") or "YouTube Audio").strip()
+                    author = entry.get("uploader", "") or entry.get("channel", "")
+                    dur_s = int(entry.get("duration") or 0)
+                    if vid and len(vid) == 11 and not is_invalid_yt_title(title):
+                        disp_t = devanagari_to_roman(title) or title
+                        META_CACHE[vid] = {"title": title, "author": author, "duration": dur_s, "chapters": []}
+                        items.append({"id": vid, "title": disp_t})
+                if items:
+                    LAST_LOG["playlist_items_found"] = len(items)
+                    LAST_LOG["playlist_source"] = "ydl_inprocess_flat"
+                    return _finalize_batch(items[:max_items], start_num=start_num)
+        except Exception as e:
+            print("Inprocess URL search warning:", e)
+
+    if plist_from_url:
+        rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
+        if rss_items:
+            LAST_LOG["playlist_items_found"] = len(rss_items)
+            LAST_LOG["playlist_source"] = "youtube_rss"
+            return _finalize_batch(rss_items, start_num=start_num)
+
+    if vid_from_url:
+        return build_single_video_items(vid_from_url, start_num=start_num)
+    return []
+
+
 @app.route("/yt_search")
 def yt_search():
+    global LAST_SOURCE_URL, LAST_BATCH_START
     raw_q = request.args.get("q", "").strip()
     start_arg = request.args.get("start", "").strip()
     if not raw_q:
@@ -1727,35 +1835,30 @@ def yt_search():
 
     if use_last_only:
         if not LAST_FULL_ITEMS:
-            m_disk, s_disk, q_disk, f_disk = _load_cache()
+            m_disk, s_disk, q_disk, f_disk, url_disk, bs_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
             if q_disk and not LAST_QUEUE:
                 LAST_QUEUE[:] = q_disk
             if f_disk:
                 LAST_FULL_ITEMS[:] = f_disk
-        return jsonify(_finalize_batch(list(LAST_FULL_ITEMS), start_num=start_num, save_full=False))
+            if url_disk and not LAST_SOURCE_URL:
+                LAST_SOURCE_URL = url_disk
+            if bs_disk and LAST_BATCH_START == 1:
+                LAST_BATCH_START = bs_disk
+        if LAST_FULL_ITEMS:
+            return jsonify(_finalize_batch(list(LAST_FULL_ITEMS), start_num=start_num, save_full=False))
+        if LAST_SOURCE_URL:
+            return jsonify(_search_url_internal(LAST_SOURCE_URL, start_num=start_num))
+        return jsonify([])
 
     q_lower = q.lower()
     is_url = q_lower.startswith("http://") or q_lower.startswith("https://")
-    vid_from_url, plist_from_url = extract_youtube_ids(q) if is_url else ("", "")
+    if is_url:
+        return jsonify(_search_url_internal(q, start_num=start_num))
 
-    if is_url and vid_from_url and not plist_from_url:
-        return jsonify(build_single_video_items(vid_from_url, start_num=start_num))
-
-    if is_url and plist_from_url:
-        it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=100)
-        if it_items and (start_num <= len(it_items) or yt_dlp is None):
-            LAST_LOG["playlist_items_found"] = len(it_items)
-            LAST_LOG["playlist_source"] = "youtube_innertube"
-            return jsonify(_finalize_batch(it_items, start_num=start_num))
-
-    max_items = 100 if is_url else max(15, start_num + 10)
-    target = (
-        f"https://www.youtube.com/playlist?list={plist_from_url}"
-        if (is_url and plist_from_url)
-        else (q if is_url else f"ytsearch{min(30, max_items)}:{q}")
-    )
+    max_items = max(15, start_num + 10)
+    target = f"ytsearch{min(30, max_items)}:{q}"
 
     if yt_dlp is not None:
         try:
@@ -1790,20 +1893,12 @@ def yt_search():
         except Exception as e:
             print("Inprocess search warning:", e)
 
-    if is_url and plist_from_url:
-        rss_items = fetch_playlist_items_from_rss(plist_from_url, max_items=25)
-        if rss_items:
-            LAST_LOG["playlist_items_found"] = len(rss_items)
-            LAST_LOG["playlist_source"] = "youtube_rss"
-            return jsonify(_finalize_batch(rss_items, start_num=start_num))
-
-    if is_url and vid_from_url:
-        return jsonify(build_single_video_items(vid_from_url, start_num=start_num))
     return jsonify([])
 
 
 @app.route("/yt_stream")
 def yt_stream():
+    global LAST_SOURCE_URL, LAST_BATCH_START
     raw_id = request.args.get("id", "").strip()
     if not raw_id:
         return "Missing video ID", 400
@@ -1815,13 +1910,17 @@ def yt_stream():
 
     if is_chapter:
         if raw_id not in META_CACHE:
-            m_disk, s_disk, q_disk, f_disk = _load_cache()
+            m_disk, s_disk, q_disk, f_disk, url_disk, bs_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
             if q_disk and not LAST_QUEUE:
                 LAST_QUEUE[:] = q_disk
             if f_disk and not LAST_FULL_ITEMS:
                 LAST_FULL_ITEMS[:] = f_disk
+            if url_disk and not LAST_SOURCE_URL:
+                LAST_SOURCE_URL = url_disk
+            if bs_disk and LAST_BATCH_START == 1:
+                LAST_BATCH_START = bs_disk
         if raw_id not in META_CACHE:
             fetch_video_meta(base_vid, need_chapters=True)
 
@@ -1838,13 +1937,17 @@ def yt_stream():
                 pass
     else:
         if raw_id not in META_CACHE:
-            m_disk, s_disk, q_disk, f_disk = _load_cache()
+            m_disk, s_disk, q_disk, f_disk, url_disk, bs_disk = _load_cache()
             META_CACHE.update(m_disk)
             STREAM_URL_CACHE.update(s_disk)
             if q_disk and not LAST_QUEUE:
                 LAST_QUEUE[:] = q_disk
             if f_disk and not LAST_FULL_ITEMS:
                 LAST_FULL_ITEMS[:] = f_disk
+            if url_disk and not LAST_SOURCE_URL:
+                LAST_SOURCE_URL = url_disk
+            if bs_disk and LAST_BATCH_START == 1:
+                LAST_BATCH_START = bs_disk
         raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
 
     _, ck_count, has_auth = _sanitize_netscape_cookies(os.environ.get("YT_COOKIES", ""))
@@ -1962,7 +2065,7 @@ def yt_stream():
                         LAST_LOG["real_bytes_sent"] = sent_total
                         yield chunk
                         if sent_total > 24576:
-                            time.sleep(0.16)
+                            time.sleep(0.11)
                     else:
                         if os.path.isfile(final_mp3) and cur_path != final_mp3:
                             f.close()
