@@ -261,9 +261,10 @@ def urlopen_yt(req, timeout=7.0, use_proxy=True):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+# YouTube व YouTube Music (music.youtube.com) दोन्ही लिंक्स ओळखण्यासाठी अपडेट केलेले फंक्शन
 def extract_youtube_ids(url):
     vid_match = re.search(
-        r"(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})",
+        r"(?:youtu\.be/|(?:music\.)?youtube(?:-nocookie)?\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})",
         url,
         flags=re.I
     )
@@ -273,6 +274,17 @@ def extract_youtube_ids(url):
     return vid, plist
 
 
+def normalize_yt_music_url(url):
+    if not url:
+        return ""
+    return re.sub(r"https?://music\.youtube\.com", "https://www.youtube.com", url.strip(), flags=re.I)
+
+
+def extract_spotify_playlist_id(url):
+    m = re.search(r"open\.spotify\.com/(?:intl-[a-z]{2}/)?playlist/([A-Za-z0-9]+)", url or "", flags=re.I)
+    return m.group(1) if m else ""
+
+
 def parse_query_and_offset(raw_q, start_arg=""):
     start_num = 1
     clean_start = (start_arg or "").translate(_MARATHI_DIGITS).strip()
@@ -280,24 +292,19 @@ def parse_query_and_offset(raw_q, start_arg=""):
         start_num = max(1, int(clean_start))
 
     q = (raw_q or "").strip()
-    # @11, @२१, #11 किंवा #२१ ओळखण्यासाठी मराठी अंकांचे इंग्रजीत रूपांतर करा (मूळ URL अबाधित ठेवून)
     q_norm = q.translate(_MARATHI_DIGITS).strip()
 
-    # फक्त "@11" किंवा "#11" टाकल्यास आधीच्याच यादीतील ११ पासूनची गाणी द्या
     m_only = re.match(r"^[@#]\s*(\d+)$", q_norm)
     if m_only:
         return "", max(1, int(m_only.group(1))), True
 
-    # "next 10", "next", "पुढचे 10", "पुढचे १०", "पुढील 10" टाकल्यास पुढील १० ट्रॅक्स द्या
     if q_norm.lower() in ("next 10", "next", "next batch", "पुढचे 10", "पुढचे", "पुढील 10", "पुढील गाणी"):
         next_start = (LAST_BATCH_START + 10) if (LAST_FULL_ITEMS or LAST_SOURCE_URL) else 1
         return "", max(1, next_start), True
 
-    # लिंक किंवा शोध शब्दाच्या शेवटी "@11" किंवा "#11" असल्यास ते वेगळे काढा
     m_suffix = re.search(r"(?:\s*[@#]\s*(\d+))$", q_norm)
     if m_suffix:
         start_num = max(1, int(m_suffix.group(1)))
-        # मूळ q मधून शेवटचा @/ भाग काढा जेणेकरून URL मधील केसिंग बदलणार नाही
         m_orig_suf = re.search(r"(?:\s*[@#]\s*[\d०-९]+)$", q)
         if m_orig_suf:
             q = q[:m_orig_suf.start()].strip()
@@ -828,7 +835,7 @@ def fetch_video_meta(vid, need_chapters=False):
     return title, author
 
 
-# --- YouTube प्लेलिस्ट मधील १०० पर्यंत व्हिडिओ काढण्याचे मार्ग ---
+# --- YouTube / YouTube Music प्लेलिस्ट मधील १०० पर्यंत व्हिडिओ काढण्याचे मार्ग ---
 def fetch_playlist_items_from_rss(plist_id, max_items=25):
     items = []
     try:
@@ -934,6 +941,131 @@ def fetch_playlist_items_from_innertube(plist_id, max_items=100):
     except Exception as e:
         print("Playlist Innertube warning:", e)
     return items
+
+
+# --- Spotify प्लेलिस्ट लिंक वरून गाणी काढून YouTube सोर्सशी मॅप करणे ---
+def fetch_spotify_tracks_from_link(sp_url, max_tracks=25):
+    plist_id = extract_spotify_playlist_id(sp_url)
+    if not plist_id:
+        return []
+
+    tracks = []
+    seen = set()
+    embed_url = f"https://open.spotify.com/embed/playlist/{plist_id}"
+    req = urllib.request.Request(
+        embed_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+
+        m_nd = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page_html, flags=re.S)
+        if m_nd:
+            try:
+                nd = json.loads(m_nd.group(1))
+
+                def _walk_sp(node):
+                    if len(tracks) >= max_tracks:
+                        return
+                    if isinstance(node, dict):
+                        title = node.get("name") or node.get("title")
+                        artists = node.get("artists")
+                        if isinstance(title, str) and isinstance(artists, list) and len(artists) > 0:
+                            a_names = ", ".join(
+                                str(a.get("name", "")).strip()
+                                for a in artists if isinstance(a, dict) and a.get("name")
+                            )
+                            q_str = f"{title.strip()} {a_names}".strip()
+                            key = q_str.lower()
+                            if len(title.strip()) >= 2 and key not in seen:
+                                seen.add(key)
+                                tracks.append(q_str)
+                        for v in node.values():
+                            _walk_sp(v)
+                    elif isinstance(node, list):
+                        for it in node:
+                            _walk_sp(it)
+
+                _walk_sp(nd)
+            except Exception:
+                pass
+
+        if not tracks:
+            for m_tr in re.finditer(r'"name"\s*:\s*"([^"]{2,100})".{0,250}?"artists"\s*:\s*\[\s*\{[^}]*"name"\s*:\s*"([^"]{1,80})"', page_html):
+                t_raw = html.unescape(m_tr.group(1)).strip()
+                a_raw = html.unescape(m_tr.group(2)).strip()
+                q_str = f"{t_raw} {a_raw}".strip()
+                key = q_str.lower()
+                if key not in seen:
+                    seen.add(key)
+                    tracks.append(q_str)
+                    if len(tracks) >= max_tracks:
+                        break
+    except Exception as e:
+        print("Spotify embed fetch warning:", e)
+
+    return tracks
+
+
+def _resolve_single_yt_query(q_str):
+    if yt_dlp is None:
+        return None
+    try:
+        opts = {
+            "extract_flat": True,
+            "quiet": True,
+            "no_warnings": True,
+            "retries": 0,
+            "playlistend": 1,
+        }
+        if get_proxy():
+            opts["proxy"] = get_proxy()
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            data = ydl.extract_info(f"ytsearch1:{q_str}", download=False)
+            entries = (data or {}).get("entries") or []
+            for entry in entries:
+                if not entry:
+                    continue
+                vid = (entry.get("id") or "").strip()
+                title = (entry.get("title") or q_str).strip()
+                author = entry.get("uploader", "") or entry.get("channel", "")
+                dur_s = int(entry.get("duration") or 0)
+                if vid and len(vid) == 11 and not is_invalid_yt_title(title):
+                    disp_t = devanagari_to_roman(title) or title
+                    META_CACHE[vid] = {"title": title, "author": author, "duration": dur_s, "chapters": []}
+                    return {"id": vid, "title": disp_t}
+    except Exception as e:
+        print(f"Spotify->YT map warning ({q_str}):", e)
+    return None
+
+
+def _build_spotify_playlist_items(sp_url, start_num=1):
+    sp_queries = fetch_spotify_tracks_from_link(sp_url, max_tracks=25)
+    if not sp_queries:
+        return []
+
+    mapped = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_resolve_single_yt_query, s_q) for s_q in sp_queries[:15]]
+        for fut in as_completed(futs, timeout=20.0):
+            try:
+                res = fut.result()
+                if res:
+                    mapped.append(res)
+            except Exception:
+                pass
+
+    if not mapped:
+        return []
+
+    LAST_LOG["playlist_items_found"] = len(mapped)
+    LAST_LOG["playlist_source"] = "spotify_link_yt_mapped"
+    return _finalize_batch(mapped, start_num=start_num)
 
 
 # --- १. ऑडिओ लिंक व yt-dlp मधून Chapters काढणे ---
@@ -1219,7 +1351,6 @@ def _is_complete_disk_mp3(track_id):
     sz = os.path.getsize(final_mp3)
     if sz >= min_b:
         return True
-    # अर्धवट सेव्ह झालेली जुनी फाईल काढून टाका
     try:
         os.remove(final_mp3)
     except Exception:
@@ -1261,7 +1392,6 @@ def _run_prebuf_download(track_id, cancel_ev):
                     PREBUF_STATE["status"] = "failed"
             return False
 
-        # जर yt-dlp ने नवीन duration शोधले असेल तर ते अपडेट करा
         _, ch_start, ch_end = _get_track_segment(track_id)
         seg_dur = (ch_end - ch_start) if (ch_end > ch_start) else 0
         min_bytes = _min_valid_mp3_bytes(seg_dur)
@@ -1356,7 +1486,6 @@ def _run_prebuf_download(track_id, cancel_ev):
 
         got_size = os.path.getsize(part_mp3) if os.path.isfile(part_mp3) else 0
         rc = proc.returncode
-        # अर्धवट उतरलेली फाईल कधीच पूर्ण म्हणून सेव्ह करू नका
         is_complete = (
             not cancel_ev.is_set()
             and got_size >= min_bytes
@@ -1452,7 +1581,6 @@ def _schedule_prebuffer_next(current_id):
                 break
             time.sleep(0.5)
 
-        # चालू ट्रॅकचे सुरुवातीचे बफरिंग स्थिर झाल्यावर 5 सेकंदांनी पुढचा भाग तयार करा
         time.sleep(5.0)
 
         try:
@@ -1489,8 +1617,8 @@ def home():
     ydl_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "missing") if yt_dlp else "missing"
     return jsonify({
         "status": "running",
-        "service": "Shiva Pure YouTube Audio & Streaming TTS Bridge",
-        "mode": "youtube_auto_split_v12_1",
+        "service": "Shiva YouTube, YouTube Music, Spotify Playlist & Streaming TTS Bridge",
+        "mode": "youtube_ytm_spotify_bridge_v12_2",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
@@ -1511,6 +1639,18 @@ def home():
         "prebuf_target": PREBUF_STATE["target_id"],
         "prebuf_status": PREBUF_STATE["status"]
     })
+
+
+@app.route("/sp_playlist")
+def sp_playlist():
+    raw_q = request.args.get("q", "").strip()
+    start_arg = request.args.get("start", "").strip()
+    if not raw_q:
+        return jsonify([])
+
+    q, start_num, _ = parse_query_and_offset(raw_q, start_arg)
+    _remember_source_url(q)
+    return jsonify(_build_spotify_playlist_items(q, start_num=start_num))
 
 
 @app.route("/yt_test")
@@ -1734,7 +1874,6 @@ def build_single_video_items(vid, start_num=1):
         items = _store_chapter_entries(vid, author, chapters)
         return _finalize_batch(items, start_num=start_num)
 
-    # ६ मिनिटांपेक्षा मोठ्या पण Timestamps नसलेल्या ज्यूकबॉक्सचे आपोआप ४-४ मिनिटांचे भाग करा (Redmi 4A वर अखंड प्लेबॅकसाठी)
     if duration > 360:
         items, v_parts = _make_virtual_parts(vid, title, author, duration, chunk_sec=240)
         META_CACHE.setdefault(vid, {})["chapters"] = v_parts
@@ -1760,7 +1899,12 @@ def build_single_video_items(vid, start_num=1):
 
 def _search_url_internal(q, start_num=1):
     _remember_source_url(q)
-    vid_from_url, plist_from_url = extract_youtube_ids(q)
+
+    if "open.spotify.com/playlist/" in q.lower():
+        return _build_spotify_playlist_items(q, start_num=start_num)
+
+    norm_q = normalize_yt_music_url(q)
+    vid_from_url, plist_from_url = extract_youtube_ids(norm_q)
 
     if vid_from_url and not plist_from_url:
         return build_single_video_items(vid_from_url, start_num=start_num)
@@ -1769,14 +1913,14 @@ def _search_url_internal(q, start_num=1):
         it_items = fetch_playlist_items_from_innertube(plist_from_url, max_items=100)
         if it_items and (start_num <= len(it_items) or yt_dlp is None):
             LAST_LOG["playlist_items_found"] = len(it_items)
-            LAST_LOG["playlist_source"] = "youtube_innertube"
+            LAST_LOG["playlist_source"] = "youtube_music_innertube" if "music.youtube.com" in q.lower() else "youtube_innertube"
             return _finalize_batch(it_items, start_num=start_num)
 
     max_items = 100
     target = (
         f"https://www.youtube.com/playlist?list={plist_from_url}"
         if plist_from_url
-        else q
+        else norm_q
     )
 
     if yt_dlp is not None:
@@ -2005,8 +2149,6 @@ def yt_stream():
     def generate():
         sent_total = 0
         try:
-            already_ready = has_complete_disk or (os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 4096)
-
             wait_start = time.time()
             while time.time() - wait_start < 24.0:
                 if _is_complete_disk_mp3(raw_id):
