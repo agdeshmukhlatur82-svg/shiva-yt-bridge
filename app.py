@@ -63,10 +63,10 @@ def _load_cache():
                 data = json.load(f)
                 if isinstance(data, dict):
                     return (
-                        data.get("meta", {}),
-                        data.get("streams", {}),
-                        data.get("queue", []),
-                        data.get("full_items", []),
+                        data.get("meta", {}) if isinstance(data.get("meta"), dict) else {},
+                        data.get("streams", {}) if isinstance(data.get("streams"), dict) else {},
+                        data.get("queue", []) if isinstance(data.get("queue"), list) else [],
+                        data.get("full_items", []) if isinstance(data.get("full_items"), list) else [],
                         str(data.get("last_source_url", "") or ""),
                         int(data.get("last_batch_start", 1) or 1)
                     )
@@ -98,6 +98,25 @@ def _save_cache():
 
 
 META_CACHE, STREAM_URL_CACHE, LAST_QUEUE, LAST_FULL_ITEMS, LAST_SOURCE_URL, LAST_BATCH_START = _load_cache()
+
+
+def _hydrate_saavn_cache_from_disk(sid):
+    """सर्व्हर रीस्टार्टनंतर किंवा कॅश हरवल्यास डिस्कवरील saavn_ नोंदी पुन्हा भरा."""
+    if sid in STREAM_URL_CACHE and sid in META_CACHE:
+        return
+    try:
+        if os.path.exists(CACHE_FILE):
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                disk_streams = data.get("streams") or {}
+                disk_meta = data.get("meta") or {}
+                if sid in disk_streams and sid not in STREAM_URL_CACHE:
+                    STREAM_URL_CACHE[sid] = disk_streams[sid]
+                if sid in disk_meta and sid not in META_CACHE:
+                    META_CACHE[sid] = disk_meta[sid]
+    except Exception:
+        pass
 
 
 def detect_js_runtimes():
@@ -565,6 +584,32 @@ def _extract_saavn_download_url(dl):
     return ""
 
 
+def _lookup_saavn_mirrors(raw_id):
+    """दुसऱ्या JioSaavn मिररवरून (url, title) मिळवण्याचा प्रयत्न."""
+    endpoints = [
+        f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}",
+        f"https://saavn.dev/api/songs/{urllib.parse.quote(raw_id)}",
+        f"https://jiosaavn-api-privatecvc2.vercel.app/songs?ids={urllib.parse.quote(raw_id)}",
+    ]
+    for ep in endpoints:
+        try:
+            req = urllib.request.Request(ep, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=7.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            rows = data.get("data")
+            if isinstance(rows, dict):
+                rows = (rows.get("results") if isinstance(rows.get("results"), list) else [rows])
+            if isinstance(rows, list) and rows:
+                row0 = rows[0] or {}
+                url = _extract_saavn_download_url(row0.get("downloadUrl"))
+                title = html.unescape(str(row0.get("name") or row0.get("title") or "")).strip()
+                if url:
+                    return url, title
+        except Exception as e:
+            print(f"Saavn mirror warning ({ep}):", e)
+    return "", ""
+
+
 @app.route("/saavn_search")
 def saavn_search():
     q = (request.args.get("q") or "").strip()
@@ -595,28 +640,39 @@ def saavn_search():
 @app.route("/saavn_stream")
 def saavn_stream():
     sid = (request.args.get("id") or "").strip()
+    if not sid:
+        return "Saavn stream not found", 404
+
+    _hydrate_saavn_cache_from_disk(sid)
     cached = STREAM_URL_CACHE.get(sid) or {}
     url = str(cached.get("url") or "").strip()
     raw_id = sid.replace("saavn_", "", 1) if sid.startswith("saavn_") else sid
+    title = str((META_CACHE.get(sid) or {}).get("title") or "").strip()
 
     if not url and raw_id:
-        try:
-            u = f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}"
-            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            rows = data.get("data")
-            if isinstance(rows, dict):
-                rows = [rows]
-            if isinstance(rows, list) and rows:
-                url = _extract_saavn_download_url(rows[0].get("downloadUrl"))
-                if url:
-                    STREAM_URL_CACHE[sid] = {"url": url, "ts": time.time()}
-                    _save_cache()
-        except Exception as e:
-            print("Saavn lookup error:", e)
+        url, mirror_title = _lookup_saavn_mirrors(raw_id)
+        if mirror_title and not title:
+            title = mirror_title
+            META_CACHE[sid] = {"title": title}
+        if url:
+            STREAM_URL_CACHE[sid] = {"url": url, "ts": time.time()}
+            _save_cache()
 
     if not url:
+        # सर्व मिरर 404 देत असल्यास गाण्याच्या नावावरून YouTube वर fallback
+        query_title = title or raw_id
+        if query_title and yt_dlp is not None:
+            try:
+                with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "no_warnings": True}) as ydl:
+                    info = ydl.extract_info(f"ytsearch1:{query_title} marathi song", download=False) or {}
+                entries = info.get("entries") or []
+                if entries:
+                    yt_id = str((entries[0] or {}).get("id") or "").strip()
+                    if len(yt_id) == 11:
+                        print(f"Saavn fallback -> YouTube: {sid} ({query_title}) => {yt_id}")
+                        return _stream_youtube_by_id(yt_id)
+            except Exception as e:
+                print("Saavn->YT fallback error:", e)
         return "Saavn stream not found", 404
 
     cmd = [
@@ -950,64 +1006,7 @@ def _start_prebuf_worker(track_id, keep_ids=None, update_last_log=False):
     return True
 
 
-@app.route("/")
-def home():
-    return jsonify({
-        "status": "running",
-        "priority": ["youtube", "jiosaavn", "apple_podcasts", "youtube_music_fallback"],
-        "prebuf_target": PREBUF_STATE["target_id"],
-        "prebuf_status": PREBUF_STATE["status"]
-    })
-
-
-@app.route("/yt_test")
-def yt_test():
-    vid = request.args.get("v", "80ddNdIt62U").strip()
-    if "http" in vid:
-        vid = extract_youtube_ids(vid)[0] or vid
-    t0 = time.time()
-    u, use_p, tag, hdrs, err, logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
-    if u:
-        STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
-        _save_cache()
-    return jsonify({"vid": vid, "audio_url_found": bool(u), "winner_client": tag, "elapsed_sec": round(time.time() - t0, 2), "attempts": logs, "error": err})
-
-
-@app.route("/yt_last_log")
-def yt_last_log():
-    LAST_LOG["last_source_url"] = LAST_SOURCE_URL
-    LAST_LOG["batch_start"] = LAST_BATCH_START
-    return jsonify(LAST_LOG)
-
-
-@app.route("/yt_search")
-def yt_search():
-    raw_q = (request.args.get("q") or "").strip()
-    if not raw_q:
-        return jsonify([])
-    q = normalize_yt_music_url(raw_q) if is_yt_music_url(raw_q) else raw_q
-    vid, plist = extract_youtube_ids(q)
-    if vid and not plist:
-        title, _ = fetch_video_meta(vid, need_chapters=False)
-        return jsonify([{"id": vid, "title": title or vid}])
-    if yt_dlp is None:
-        return jsonify([])
-    target = f"https://www.youtube.com/playlist?list={plist}" if plist else f"ytsearch10:{q}"
-    with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "no_warnings": True, "playlistend": 15}) as ydl:
-        data = ydl.extract_info(target, download=False) or {}
-    items = []
-    for e in (data.get("entries") or []):
-        eid = (e.get("id") or "").strip()
-        if len(eid) == 11:
-            items.append({"id": eid, "title": devanagari_to_roman(e.get("title") or "") or (e.get("title") or eid)})
-    return jsonify(items)
-
-
-@app.route("/yt_stream")
-def yt_stream():
-    raw_id = (request.args.get("id") or "").strip()
-    if not raw_id:
-        return "Missing video ID", 400
+def _stream_youtube_by_id(raw_id):
     t0 = time.time()
     base_vid = raw_id.split("__ch__")[0]
     raw_title, _ = fetch_video_meta(base_vid, need_chapters=False)
@@ -1067,7 +1066,72 @@ def yt_stream():
                     break
         LAST_LOG["status"] = "finished"
 
-    return Response(stream_with_context(generate()), mimetype="audio/mpeg", headers={"Cache-Control": "no-cache", "Connection": "close"})
+    return Response(
+        stream_with_context(generate()),
+        mimetype="audio/mpeg",
+        headers={"Cache-Control": "no-cache", "Connection": "close"}
+    )
+
+
+@app.route("/")
+def home():
+    return jsonify({
+        "status": "running",
+        "priority": ["youtube", "jiosaavn", "apple_podcasts", "youtube_music_fallback"],
+        "prebuf_target": PREBUF_STATE["target_id"],
+        "prebuf_status": PREBUF_STATE["status"]
+    })
+
+
+@app.route("/yt_test")
+def yt_test():
+    vid = request.args.get("v", "80ddNdIt62U").strip()
+    if "http" in vid:
+        vid = extract_youtube_ids(vid)[0] or vid
+    t0 = time.time()
+    u, use_p, tag, hdrs, err, logs = _fetch_inprocess_ytdlp_audio(vid, update_last_log=False)
+    if u:
+        STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
+        _save_cache()
+    return jsonify({"vid": vid, "audio_url_found": bool(u), "winner_client": tag, "elapsed_sec": round(time.time() - t0, 2), "attempts": logs, "error": err})
+
+
+@app.route("/yt_last_log")
+def yt_last_log():
+    LAST_LOG["last_source_url"] = LAST_SOURCE_URL
+    LAST_LOG["batch_start"] = LAST_BATCH_START
+    return jsonify(LAST_LOG)
+
+
+@app.route("/yt_search")
+def yt_search():
+    raw_q = (request.args.get("q") or "").strip()
+    if not raw_q:
+        return jsonify([])
+    q = normalize_yt_music_url(raw_q) if is_yt_music_url(raw_q) else raw_q
+    vid, plist = extract_youtube_ids(q)
+    if vid and not plist:
+        title, _ = fetch_video_meta(vid, need_chapters=False)
+        return jsonify([{"id": vid, "title": title or vid}])
+    if yt_dlp is None:
+        return jsonify([])
+    target = f"https://www.youtube.com/playlist?list={plist}" if plist else f"ytsearch10:{q}"
+    with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "no_warnings": True, "playlistend": 15}) as ydl:
+        data = ydl.extract_info(target, download=False) or {}
+    items = []
+    for e in (data.get("entries") or []):
+        eid = (e.get("id") or "").strip()
+        if len(eid) == 11:
+            items.append({"id": eid, "title": devanagari_to_roman(e.get("title") or "") or (e.get("title") or eid)})
+    return jsonify(items)
+
+
+@app.route("/yt_stream")
+def yt_stream():
+    raw_id = (request.args.get("id") or "").strip()
+    if not raw_id:
+        return "Missing video ID", 400
+    return _stream_youtube_by_id(raw_id)
 
 
 @app.route("/tts", methods=["GET", "POST"])
