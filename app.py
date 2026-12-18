@@ -657,7 +657,7 @@ def saavn_stream():
         "-vn", "-ar", "44100", "-ac", "2", "-b:a", "128k",
         "-f", "mp3", "pipe:1"
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def gen():
         try:
@@ -668,6 +668,9 @@ def saavn_stream():
                 yield chunk
         finally:
             try:
+                err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="ignore").strip()
+                if err_txt:
+                    print("Saavn ffmpeg stderr:", err_txt[:240])
                 proc.kill()
             except Exception:
                 pass
@@ -810,17 +813,12 @@ def resolve_youtube_audio_url_fast(vid, force_refresh=False, skip_tags=None, upd
         cached = STREAM_URL_CACHE.get(vid)
         if cached and cached.get("url") and cached.get("tag") not in skip_tags and (now - cached.get("ts", 0) < 7200):
             return cached["url"], cached.get("use_proxy", False), cached.get("tag", "cache"), cached.get("headers", {}), True
-    if not RESOLVE_LOCK.acquire(timeout=22.0):
-        return "", True, "", {}, False
-    try:
-        u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, skip_tags=skip_tags, update_last_log=update_last_log)
-        if u:
-            STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
-            _save_cache()
-            return u, use_p, tag, hdrs, False
-        return "", True, "", {}, False
-    finally:
-        RESOLVE_LOCK.release()
+    u, use_p, tag, hdrs, err, _ = _fetch_inprocess_ytdlp_audio(vid, skip_tags=skip_tags, update_last_log=update_last_log)
+    if u:
+        STREAM_URL_CACHE[vid] = {"url": u, "use_proxy": use_p, "tag": tag, "headers": {}, "ts": time.time()}
+        _save_cache()
+        return u, use_p, tag, hdrs, False
+    return "", True, "", {}, False
 
 
 # --- प्री-बफरिंग ---
@@ -939,10 +937,16 @@ def _run_prebuf_download(track_id, cancel_ev):
 
         while not cancel_ev.is_set() and proc.poll() is None:
             cur_sz = os.path.getsize(part_mp3) if os.path.isfile(part_mp3) else 0
-            if cur_sz == 0 and (time.time() - ff_t0) > 14.0:
+            if cur_sz == 0 and (time.time() - ff_t0) > 25.0:
                 proc.kill()
                 break
             time.sleep(0.25)
+
+        err_txt = ""
+        try:
+            err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
 
         with PREBUF_LOCK:
             if PREBUF_STATE["cancel_ev"] is cancel_ev:
@@ -955,6 +959,11 @@ def _run_prebuf_download(track_id, cancel_ev):
                 if PREBUF_STATE["cancel_ev"] is cancel_ev:
                     PREBUF_STATE["status"] = "ready"
             return True
+
+        if err_txt:
+            print(f"Prebuf ffmpeg error ({track_id}):", err_txt[:240])
+            if _should_log_for(cancel_ev):
+                LAST_LOG["error"] = f"ffmpeg: {err_txt[:180]}"
 
         if tag:
             failed_tags.add(tag)
