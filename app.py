@@ -556,20 +556,6 @@ def _store_chapter_entries(vid, author, chapters):
     return items
 
 
-def _make_virtual_parts(vid, title, author, total_duration, chunk_sec=240):
-    base_title = (devanagari_to_roman(title) or title or f"YouTube {vid}").strip()[:34].strip()
-    parts, start, idx = [], 0, 0
-    while start < total_duration and idx < 80:
-        end = min(start + chunk_sec, total_duration)
-        if 0 < (total_duration - end) < 35:
-            end = total_duration
-        mm, ss = divmod(start, 60)
-        parts.append({"title": f"Part {idx + 1} ({mm:02d}:{ss:02d}) {base_title}", "start": start, "end": end})
-        start = end
-        idx += 1
-    return _store_chapter_entries(vid, author, parts), parts
-
-
 def _meta_task_watch_html(vid, use_proxy=False):
     title, author, chapters, duration, got_full = "", "", [], 0, False
     seen, desc_texts = set(), []
@@ -710,6 +696,17 @@ def fetch_video_meta(vid, need_chapters=False):
 
 
 # --- JioSaavn & Apple Podcasts सोपे रूट्स ---
+def _extract_saavn_download_url(dl):
+    if not isinstance(dl, list) or not dl:
+        return ""
+    for item in reversed(dl):
+        if isinstance(item, dict):
+            u = str(item.get("url") or item.get("link") or "").strip()
+            if u.startswith("http"):
+                return u
+    return ""
+
+
 @app.route("/saavn_search")
 def saavn_search():
     q = (request.args.get("q") or "").strip()
@@ -717,18 +714,20 @@ def saavn_search():
         return jsonify([])
     try:
         u = f"https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query={urllib.parse.quote(q)}&limit=10"
-        with urllib.request.urlopen(u, timeout=8.0) as resp:
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         results = (data.get("data") or {}).get("results") or []
         out = []
         for r in results[:10]:
-            sid = str(r.get("id") or "")
+            sid = str(r.get("id") or "").strip()
             name = html.unescape(str(r.get("name") or r.get("title") or "JioSaavn"))
-            dl = r.get("downloadUrl") or []
-            stream_url = dl[-1].get("url") if (isinstance(dl, list) and dl) else ""
+            stream_url = _extract_saavn_download_url(r.get("downloadUrl"))
             if sid:
-                STREAM_URL_CACHE[f"saavn_{sid}"] = {"url": stream_url, "ts": time.time()}
-                out.append({"id": f"saavn_{sid}", "title": name})
+                key = f"saavn_{sid}"
+                STREAM_URL_CACHE[key] = {"url": stream_url, "ts": time.time()}
+                out.append({"id": key, "title": name})
+        _save_cache()
         return jsonify(out)
     except Exception as e:
         return jsonify({"error": str(e)}), 502
@@ -738,12 +737,29 @@ def saavn_search():
 def saavn_stream():
     sid = (request.args.get("id") or "").strip()
     cached = STREAM_URL_CACHE.get(sid) or {}
-    url = cached.get("url") or ""
+    url = str(cached.get("url") or "").strip()
+    raw_id = sid.replace("saavn_", "", 1) if sid.startswith("saavn_") else sid
+    if not url and raw_id:
+        try:
+            u = f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}"
+            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            rows = data.get("data") or []
+            if isinstance(rows, list) and rows:
+                url = _extract_saavn_download_url(rows[0].get("downloadUrl"))
+                if url:
+                    STREAM_URL_CACHE[sid] = {"url": url, "ts": time.time()}
+                    _save_cache()
+        except Exception:
+            pass
     if not url:
         return "Saavn stream not found", 404
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     return Response(
-        stream_with_context(urllib.request.urlopen(url, timeout=15.0)),
-        mimetype="audio/mpeg"
+        stream_with_context(urllib.request.urlopen(req, timeout=15.0)),
+        mimetype="audio/mpeg",
+        headers={"Cache-Control": "no-cache", "Connection": "close"}
     )
 
 
@@ -754,7 +770,8 @@ def podcast_search():
         return jsonify([])
     try:
         u = f"https://itunes.apple.com/search?media=podcast&entity=podcast&limit=10&term={urllib.parse.quote(q)}"
-        with urllib.request.urlopen(u, timeout=8.0) as resp:
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         out = []
         for r in (data.get("results") or [])[:10]:
@@ -764,6 +781,7 @@ def podcast_search():
             if cid and feed:
                 META_CACHE[f"pod_{cid}"] = {"title": name, "feed": feed}
                 out.append({"id": f"pod_{cid}", "title": name})
+        _save_cache()
         return jsonify(out)
     except Exception as e:
         return jsonify({"error": str(e)}), 502
@@ -996,7 +1014,7 @@ def _run_prebuf_download(track_id, cancel_ev):
         ff_t0 = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with PREBUF_LOCK:
-            if cancel_ev.is_set() or PREBUF_STATE["cancel_ev"] is not cancel_ev:
+            if cancel_ev.is_set() or PREBUF_STATE["cancel_ev"] is cancel_ev:
                 proc.kill()
                 return False
             PREBUF_STATE["proc"] = proc
