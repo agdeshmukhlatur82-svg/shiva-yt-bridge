@@ -242,15 +242,6 @@ def get_proxy():
     return os.environ.get("YT_PROXY", "").strip()
 
 
-def get_proxy_scheme():
-    p = get_proxy()
-    if not p:
-        return "none"
-    if "://" in p:
-        return p.split("://", 1)[0].lower()
-    return "http"
-
-
 def urlopen_yt(req, timeout=7.0, use_proxy=True):
     proxy = get_proxy() if use_proxy else ""
     if proxy:
@@ -279,35 +270,6 @@ def is_yt_music_url(url):
 
 def normalize_yt_music_url(url):
     return re.sub(r"https?://music\.youtube\.com", "https://www.youtube.com", (url or "").strip(), flags=re.I)
-
-
-def parse_query_and_offset(raw_q, start_arg=""):
-    start_num = 1
-    clean_start = (start_arg or "").translate(_MARATHI_DIGITS).strip()
-    if clean_start.isdigit():
-        start_num = max(1, int(clean_start))
-
-    q = (raw_q or "").strip()
-    q_norm = q.translate(_MARATHI_DIGITS).strip()
-
-    m_only = re.match(r"^[@#]\s*(\d+)$", q_norm)
-    if m_only:
-        return "", max(1, int(m_only.group(1))), True
-
-    if q_norm.lower() in ("next 10", "next", "next batch", "पुढचे 10", "पुढचे", "पुढील 10", "पुढील गाणी"):
-        next_start = (LAST_BATCH_START + 10) if (LAST_FULL_ITEMS or LAST_SOURCE_URL) else 1
-        return "", max(1, next_start), True
-
-    m_suffix = re.search(r"(?:\s*[@#]\s*(\d+))$", q_norm)
-    if m_suffix:
-        start_num = max(1, int(m_suffix.group(1)))
-        m_orig_suf = re.search(r"(?:\s*[@#]\s*[\d०-९]+)$", q)
-        if m_orig_suf:
-            q = q[:m_orig_suf.start()].strip()
-        else:
-            q = q_norm[:m_suffix.start()].strip()
-
-    return q, start_num, False
 
 
 def is_invalid_yt_title(title):
@@ -441,14 +403,7 @@ def synthesize_edge_tts(text, voice="mr-IN-ManoharNeural", rate="+6%"):
         loop.close()
 
 
-def cleanup_old_tts_jobs():
-    now = time.time()
-    with TTS_LOCK:
-        for k in [k for k, v in TTS_JOBS.items() if now - v["ts"] > 180]:
-            del TTS_JOBS[k]
-
-
-# --- YouTube Chapters & Metadata ---
+# --- YouTube Metadata ---
 def _parse_ts_to_sec(ts_str):
     parts = [int(p) for p in ts_str.translate(_MARATHI_DIGITS).replace(".", ":").strip().split(":")]
     if len(parts) == 3:
@@ -470,63 +425,13 @@ def _parse_timestamps_from_text(desc_text):
         ln = line.translate(_MARATHI_DIGITS).strip()
         if not ln:
             continue
-        m0 = re.match(r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*[\-\–\—to]+\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$', ln, flags=re.I)
         m1 = re.match(r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*[\-\–\—\:\|\.]*\s*(.+)$', ln)
-        m2 = re.match(r'^(?:[^\w\u0900-\u097F]*\d+[\.\)\-]\s*)?(.+?)\s*[\-\–\—\:\|]*\s*(?:\[|\()?\s*(\d{1,2}[:\.]\d{2}(?:[:\.]\d{2})?)\s*(?:\]|\))?\s*$', ln)
-        cand, start_s, end_s = "", 0, None
-        if m0 and len(m0.group(3).strip()) >= 3:
-            start_s, end_s, cand = _parse_ts_to_sec(m0.group(1)), _parse_ts_to_sec(m0.group(2)), m0.group(3).strip()
-        elif m1 and len(m1.group(2).strip()) >= 3:
-            start_s, cand = _parse_ts_to_sec(m1.group(1)), m1.group(2).strip()
-        elif m2 and len(m2.group(1).strip()) >= 3:
-            cand, start_s = m2.group(1).strip(), _parse_ts_to_sec(m2.group(2))
-        if cand:
-            cand = _clean_chapter_song_title(cand)
-            if len(cand) >= 3 and cand.lower() not in ("intro", "start", "outro", "end", "songs", "tracklist") and cand not in seen:
+        if m1 and len(m1.group(2).strip()) >= 3:
+            start_s, cand = _parse_ts_to_sec(m1.group(1)), _clean_chapter_song_title(m1.group(2).strip())
+            if len(cand) >= 3 and cand not in seen:
                 seen.add(cand)
-                item = {"title": cand, "start": start_s}
-                if end_s and end_s > start_s:
-                    item["end"] = end_s
-                chapters.append(item)
+                chapters.append({"title": cand, "start": start_s})
     return chapters
-
-
-def _extract_yt_text(title_obj):
-    if not isinstance(title_obj, dict):
-        return ""
-    if title_obj.get("simpleText"):
-        return html.unescape(str(title_obj["simpleText"])).strip()
-    runs = title_obj.get("runs")
-    if isinstance(runs, list):
-        return html.unescape("".join(str(r.get("text", "")) for r in runs)).strip()
-    return ""
-
-
-def _walk_yt_initial_data(node, chapters_out, seen_ch, desc_texts):
-    if isinstance(node, dict):
-        for ch_key in ("macroMarkersListItemRenderer", "chapterRenderer"):
-            item = node.get(ch_key)
-            if isinstance(item, dict):
-                t = _clean_chapter_song_title(_extract_yt_text(item.get("title")))
-                ms = item.get("timeRangeStartMillis")
-                if t and len(t) >= 3 and t.lower() not in ("intro", "start", "outro", "end") and t not in seen_ch:
-                    seen_ch.add(t)
-                    chapters_out.append({"title": t, "start": int(ms) // 1000 if ms is not None else 0})
-        for desc_key in ("attributedDescription", "attributedDescriptionBodyText"):
-            d_obj = node.get(desc_key)
-            if isinstance(d_obj, dict) and isinstance(d_obj.get("content"), str):
-                txt = d_obj["content"].strip()
-                if txt and txt not in desc_texts:
-                    desc_texts.append(txt)
-        if "description" in node and isinstance(node["description"], dict):
-            d_txt = _extract_yt_text(node["description"])
-            if d_txt and d_txt not in desc_texts:
-                desc_texts.append(d_txt)
-        for val in node.values():
-            _walk_yt_initial_data(val, chapters_out, seen_ch, desc_texts)
-    elif isinstance(node, list):
-        for item in node:
-            _walk_yt_initial_data(item, chapters_out, seen_ch, desc_texts)
 
 
 def _finalize_chapters(chapters, total_duration=0):
@@ -558,45 +463,29 @@ def _store_chapter_entries(vid, author, chapters):
 
 def _meta_task_watch_html(vid, use_proxy=False):
     title, author, chapters, duration, got_full = "", "", [], 0, False
-    seen, desc_texts = set(), []
     try:
         watch_url = f"https://www.youtube.com/watch?v={urllib.parse.quote(vid)}&hl=en"
         req = urllib.request.Request(watch_url, headers={"User-Agent": "Mozilla/5.0"})
         with urlopen_yt(req, timeout=6.0, use_proxy=use_proxy) as resp:
             page_html = resp.read().decode("utf-8", errors="ignore")
-            for var_pat in (
-                r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*\{',
-                r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{'
-            ):
-                m_json = re.search(var_pat, page_html)
-                if m_json:
-                    try:
-                        obj, _ = json.JSONDecoder().raw_decode(page_html, m_json.end() - 1)
-                        vd = obj.get("videoDetails") or {}
-                        if vd.get("videoId") == vid:
-                            got_full = True
-                            t_cand = html.unescape(vd.get("title") or "").strip()
-                            if t_cand and not is_invalid_yt_title(t_cand):
-                                title = t_cand
-                            if vd.get("author"):
-                                author = html.unescape(vd["author"]).strip()
-                            if vd.get("lengthSeconds"):
-                                duration = int(vd["lengthSeconds"])
-                            if vd.get("shortDescription"):
-                                desc_texts.append(vd["shortDescription"])
-                        _walk_yt_initial_data(obj, chapters, seen, desc_texts)
-                    except Exception:
-                        pass
-            if len(chapters) < 2:
-                for d_txt in desc_texts:
-                    parsed = _parse_timestamps_from_text(d_txt)
-                    if len(parsed) > len(chapters):
-                        chapters = parsed
-                    if len(chapters) >= 2:
-                        break
-    except Exception as e:
-        print(f"Watch HTML meta warning (proxy={use_proxy}):", e)
-    return title, author, _finalize_chapters(chapters, duration), duration, got_full or (len(chapters) >= 2)
+            m_json = re.search(r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*\{', page_html)
+            if m_json:
+                obj, _ = json.JSONDecoder().raw_decode(page_html, m_json.end() - 1)
+                vd = obj.get("videoDetails") or {}
+                if vd.get("videoId") == vid:
+                    got_full = True
+                    t_cand = html.unescape(vd.get("title") or "").strip()
+                    if t_cand and not is_invalid_yt_title(t_cand):
+                        title = t_cand
+                    if vd.get("author"):
+                        author = html.unescape(vd["author"]).strip()
+                    if vd.get("lengthSeconds"):
+                        duration = int(vd["lengthSeconds"])
+                    if vd.get("shortDescription"):
+                        chapters = _finalize_chapters(_parse_timestamps_from_text(vd["shortDescription"]), duration)
+    except Exception:
+        pass
+    return title, author, chapters, duration, got_full
 
 
 def _meta_task_innertube_player(vid, use_proxy=True):
@@ -620,30 +509,6 @@ def _meta_task_innertube_player(vid, use_proxy=True):
         return "", "", [], 0, False
 
 
-def _meta_task_innertube_next(vid, use_proxy=True):
-    chapters, seen, desc_texts = [], set(), []
-    try:
-        api_url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
-        body = json.dumps({
-            "context": {"client": {"clientName": "WEB", "clientVersion": "2.20250301.00.00", "hl": "en", "gl": "IN"}},
-            "videoId": vid
-        }).encode("utf-8")
-        req = urllib.request.Request(api_url, data=body, headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
-        with urlopen_yt(req, timeout=7.0, use_proxy=use_proxy) as resp:
-            yt_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            _walk_yt_initial_data(yt_data, chapters, seen, desc_texts)
-            if len(chapters) < 2:
-                for d_txt in desc_texts:
-                    parsed = _parse_timestamps_from_text(d_txt)
-                    if len(parsed) > len(chapters):
-                        chapters = parsed
-                    if len(chapters) >= 2:
-                        break
-            return "", "", _finalize_chapters(chapters, 0), 0, bool(chapters or desc_texts)
-    except Exception:
-        return "", "", [], 0, False
-
-
 def fetch_video_meta(vid, need_chapters=False):
     cached = META_CACHE.get(vid, {})
     title = "" if is_invalid_yt_title(cached.get("title", "")) else cached.get("title", "")
@@ -655,9 +520,6 @@ def fetch_video_meta(vid, need_chapters=False):
         return title, author
 
     tasks = [(_meta_task_watch_html, (vid, False)), (_meta_task_innertube_player, (vid, True))]
-    if need_chapters:
-        tasks.extend([(_meta_task_innertube_next, (vid, False)), (_meta_task_innertube_next, (vid, True))])
-
     got_full_meta = False
     executor = ThreadPoolExecutor(max_workers=len(tasks))
     futures = [executor.submit(fn, *args) for fn, args in tasks]
@@ -675,7 +537,7 @@ def fetch_video_meta(vid, need_chapters=False):
                     chapters = ch_res
                 if full_res:
                     got_full_meta = True
-                if title and (not need_chapters or len(chapters) >= 2):
+                if title:
                     break
             except Exception:
                 pass
@@ -695,13 +557,13 @@ def fetch_video_meta(vid, need_chapters=False):
     return title, author
 
 
-# --- JioSaavn & Apple Podcasts सोपे रूट्स ---
+# --- JioSaavn & Apple Podcasts ---
 def _extract_saavn_download_url(dl):
     if not isinstance(dl, list) or not dl:
         return ""
     for item in reversed(dl):
         if isinstance(item, dict):
-            u = str(item.get("url") or item.get("link") or "").strip()
+            u = str(item.get("link") or item.get("url") or "").strip()
             if u.startswith("http"):
                 return u
     return ""
@@ -726,6 +588,7 @@ def saavn_search():
             if sid:
                 key = f"saavn_{sid}"
                 STREAM_URL_CACHE[key] = {"url": stream_url, "ts": time.time()}
+                META_CACHE[key] = {"title": name}
                 out.append({"id": key, "title": name})
         _save_cache()
         return jsonify(out)
@@ -755,9 +618,30 @@ def saavn_stream():
             pass
     if not url:
         return "Saavn stream not found", 404
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+
+    cmd = [
+        "ffmpeg", "-loglevel", "error",
+        "-i", url,
+        "-vn", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+        "-f", "mp3", "pipe:1"
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def gen():
+        try:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     return Response(
-        stream_with_context(urllib.request.urlopen(req, timeout=15.0)),
+        stream_with_context(gen()),
         mimetype="audio/mpeg",
         headers={"Cache-Control": "no-cache", "Connection": "close"}
     )
