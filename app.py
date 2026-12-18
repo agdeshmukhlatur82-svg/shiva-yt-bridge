@@ -653,6 +653,7 @@ def saavn_stream():
 
     cmd = [
         "ffmpeg", "-loglevel", "error",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         "-i", url,
         "-vn", "-ar", "44100", "-ac", "2", "-b:a", "128k",
         "-f", "mp3", "pipe:1"
@@ -919,7 +920,11 @@ def _run_prebuf_download(track_id, cancel_ev):
 
         min_bytes = _min_valid_mp3_bytes(seg_dur)
         ua = (hdrs or {}).get("User-Agent") or "Mozilla/5.0"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-user_agent", ua]
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-user_agent", ua
+        ]
         if ch_start > 0:
             cmd.extend(["-ss", str(ch_start)])
         cmd.extend(["-vn", "-sn", "-dn", "-i", audio_url])
