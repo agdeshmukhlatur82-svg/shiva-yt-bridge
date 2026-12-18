@@ -231,27 +231,6 @@ LAST_LOG = {
 }
 
 
-def build_keepalive_mp3():
-    try:
-        cmd = [
-            "ffmpeg", "-loglevel", "error",
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-t", "0.4",
-            "-ar", "44100", "-ac", "2", "-b:a", "64k",
-            "-write_xing", "0", "-id3v2_version", "0",
-            "-f", "mp3", "pipe:1"
-        ]
-        res = subprocess.run(cmd, capture_output=True, timeout=8)
-        if res.returncode == 0 and len(res.stdout) > 500:
-            return res.stdout
-    except Exception as e:
-        print("Keepalive MP3 gen warning:", e)
-    return b""
-
-
-KEEPALIVE_MP3 = build_keepalive_mp3()
-
-
 def get_proxy():
     return os.environ.get("YT_PROXY", "").strip()
 
@@ -586,7 +565,6 @@ def _extract_saavn_download_url(dl):
 def _lookup_saavn_mirrors(raw_id):
     endpoints = [
         f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}",
-        f"https://saavn.dev/api/songs/{urllib.parse.quote(raw_id)}",
         f"https://jiosaavn-api-privatecvc2.vercel.app/songs?ids={urllib.parse.quote(raw_id)}",
     ]
     for ep in endpoints:
@@ -657,7 +635,6 @@ def saavn_stream():
             _save_cache()
 
     if not url:
-        # सर्व JioSaavn मिरर 404 देत असल्यास गाण्याच्या नावावरून थेट YouTube स्ट्रीम
         query_title = title if title else "Ganaraya Marathi song"
         if yt_dlp is not None:
             try:
@@ -1026,15 +1003,11 @@ def _stream_youtube_by_id(raw_id):
         while time.time() - wait_start < 60.0:
             if _is_complete_disk_mp3(raw_id):
                 break
-            if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 1024:
+            if os.path.isfile(part_mp3) and os.path.getsize(part_mp3) >= 16384:
                 break
             with PREBUF_LOCK:
                 if PREBUF_STATE["target_id"] == raw_id and PREBUF_STATE["status"] == "failed":
                     break
-            if KEEPALIVE_MP3:
-                sent_total += len(KEEPALIVE_MP3)
-                LAST_LOG["real_bytes_sent"] = sent_total
-                yield KEEPALIVE_MP3
             LAST_LOG["wait_seconds"] = round(time.time() - t0, 1)
             time.sleep(0.35)
 
