@@ -657,12 +657,12 @@ def saavn_stream():
             _save_cache()
 
     if not url:
-        # सर्व JioSaavn मिरर अयशस्वी असल्यास गाण्याच्या नावावरून थेट YouTube स्ट्रीम
-        query_title = title or raw_id
-        if query_title and yt_dlp is not None:
+        # सर्व JioSaavn मिरर 404 देत असल्यास गाण्याच्या नावावरून थेट YouTube स्ट्रीम
+        query_title = title if title else "Ganaraya Marathi song"
+        if yt_dlp is not None:
             try:
                 with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "no_warnings": True}) as ydl:
-                    info = ydl.extract_info(f"ytsearch1:{query_title} marathi song", download=False) or {}
+                    info = ydl.extract_info(f"ytsearch1:{query_title}", download=False) or {}
                 entries = info.get("entries") or []
                 if entries:
                     yt_id = str((entries[0] or {}).get("id") or "").strip()
