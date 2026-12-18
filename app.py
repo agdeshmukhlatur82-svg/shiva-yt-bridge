@@ -4,7 +4,6 @@ import re
 import html
 import base64
 import hashlib
-import uuid
 import asyncio
 import subprocess
 import json
@@ -13,7 +12,6 @@ import time
 import shutil
 import urllib.request
 import urllib.parse
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify, Response, stream_with_context
 
@@ -40,8 +38,6 @@ CACHE_LOCK = threading.Lock()
 RESOLVE_LOCK = threading.Lock()
 COOKIE_LOCK = threading.Lock()
 PREBUF_LOCK = threading.Lock()
-TTS_JOBS = {}
-TTS_LOCK = threading.Lock()
 
 PREBUF_STATE = {
     "target_id": "",
@@ -602,20 +598,24 @@ def saavn_stream():
     cached = STREAM_URL_CACHE.get(sid) or {}
     url = str(cached.get("url") or "").strip()
     raw_id = sid.replace("saavn_", "", 1) if sid.startswith("saavn_") else sid
+
     if not url and raw_id:
         try:
             u = f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}"
             req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=8.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            rows = data.get("data") or []
+            rows = data.get("data")
+            if isinstance(rows, dict):
+                rows = [rows]
             if isinstance(rows, list) and rows:
                 url = _extract_saavn_download_url(rows[0].get("downloadUrl"))
                 if url:
                     STREAM_URL_CACHE[sid] = {"url": url, "ts": time.time()}
                     _save_cache()
-        except Exception:
-            pass
+        except Exception as e:
+            print("Saavn lookup error:", e)
+
     if not url:
         return "Saavn stream not found", 404
 
