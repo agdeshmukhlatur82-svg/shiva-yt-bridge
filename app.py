@@ -647,6 +647,7 @@ def saavn_stream():
                         print(f"Saavn -> YouTube fallback: {sid} ({query_title}) => {yt_id}")
                         return _stream_youtube_by_id(yt_id)
             except Exception as e:
+                LAST_LOG["error"] = f"Saavn->YT fallback error: {e}"
                 print("Saavn->YT fallback error:", e)
         return "Saavn stream not found", 404
 
@@ -911,6 +912,8 @@ def _run_prebuf_download(track_id, cancel_ev):
             if tag:
                 LAST_LOG["source_used"] = tag
         if not audio_url or cancel_ev.is_set():
+            if _should_log_for(cancel_ev) and not LAST_LOG.get("error"):
+                LAST_LOG["error"] = "resolve_youtube_audio_url_fast returned empty"
             with PREBUF_LOCK:
                 if PREBUF_STATE["cancel_ev"] is cancel_ev:
                     PREBUF_STATE["status"] = "failed"
@@ -1014,6 +1017,8 @@ def _stream_youtube_by_id(raw_id):
         cur_path = final_mp3 if _is_complete_disk_mp3(raw_id) else part_mp3
         if not (os.path.isfile(cur_path) and os.path.getsize(cur_path) >= 1024):
             LAST_LOG["status"] = "stream_failed"
+            if not LAST_LOG.get("error"):
+                LAST_LOG["error"] = "prebuf_timeout_or_failed"
             return
 
         LAST_LOG.update({
