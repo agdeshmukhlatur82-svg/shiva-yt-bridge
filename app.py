@@ -101,7 +101,6 @@ META_CACHE, STREAM_URL_CACHE, LAST_QUEUE, LAST_FULL_ITEMS, LAST_SOURCE_URL, LAST
 
 
 def _hydrate_saavn_cache_from_disk(sid):
-    """सर्व्हर रीस्टार्टनंतर किंवा कॅश हरवल्यास डिस्कवरील saavn_ नोंदी पुन्हा भरा."""
     if sid in STREAM_URL_CACHE and sid in META_CACHE:
         return
     try:
@@ -585,7 +584,6 @@ def _extract_saavn_download_url(dl):
 
 
 def _lookup_saavn_mirrors(raw_id):
-    """दुसऱ्या JioSaavn मिररवरून (url, title) मिळवण्याचा प्रयत्न."""
     endpoints = [
         f"https://jiosaavn-api-privatecvc2.vercel.app/songs?id={urllib.parse.quote(raw_id)}",
         f"https://saavn.dev/api/songs/{urllib.parse.quote(raw_id)}",
@@ -659,7 +657,7 @@ def saavn_stream():
             _save_cache()
 
     if not url:
-        # सर्व मिरर 404 देत असल्यास गाण्याच्या नावावरून YouTube वर fallback
+        # सर्व JioSaavn मिरर अयशस्वी असल्यास गाण्याच्या नावावरून थेट YouTube स्ट्रीम
         query_title = title or raw_id
         if query_title and yt_dlp is not None:
             try:
@@ -669,7 +667,7 @@ def saavn_stream():
                 if entries:
                     yt_id = str((entries[0] or {}).get("id") or "").strip()
                     if len(yt_id) == 11:
-                        print(f"Saavn fallback -> YouTube: {sid} ({query_title}) => {yt_id}")
+                        print(f"Saavn -> YouTube fallback: {sid} ({query_title}) => {yt_id}")
                         return _stream_youtube_by_id(yt_id)
             except Exception as e:
                 print("Saavn->YT fallback error:", e)
