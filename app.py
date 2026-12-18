@@ -951,6 +951,7 @@ def fetch_spotify_tracks_from_link(sp_url, max_tracks=25):
 
     tracks = []
     seen = set()
+    page_html = ""
     embed_url = f"https://open.spotify.com/embed/playlist/{plist_id}"
     req = urllib.request.Request(
         embed_url,
@@ -1008,6 +1009,34 @@ def fetch_spotify_tracks_from_link(sp_url, max_tracks=25):
                         break
     except Exception as e:
         print("Spotify embed fetch warning:", e)
+
+    # Fallback 2: meta description / oEmbed मधून नाव काढणे
+    if not tracks and page_html:
+        m_desc = re.search(
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            page_html,
+            flags=re.I
+        )
+        if m_desc:
+            desc_q = html.unescape(m_desc.group(1)).strip()
+            for part in re.split(r'[·|•\n]+', desc_q):
+                part = part.strip()
+                if len(part) >= 3 and "spotify" not in part.lower() and part.lower() not in seen:
+                    seen.add(part.lower())
+                    tracks.append(part)
+                    if len(tracks) >= max_tracks:
+                        break
+
+    if not tracks:
+        try:
+            oe_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/playlist/{plist_id}"
+            with urllib.request.urlopen(oe_url, timeout=6.0) as oe_resp:
+                oe_data = json.loads(oe_resp.read().decode("utf-8", errors="ignore"))
+                oe_title = (oe_data.get("title") or "").strip()
+                if oe_title:
+                    tracks.append(oe_title)
+        except Exception:
+            pass
 
     return tracks
 
@@ -1618,7 +1647,7 @@ def home():
     return jsonify({
         "status": "running",
         "service": "Shiva YouTube, YouTube Music, Spotify Playlist & Streaming TTS Bridge",
-        "mode": "youtube_ytm_spotify_bridge_v12_2",
+        "mode": "youtube_ytm_spotify_bridge_v12_3",
         "tmp_dir": TMP_DIR,
         "yt_dlp_version": ydl_ver,
         "deno_path": deno_p,
